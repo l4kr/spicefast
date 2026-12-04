@@ -1,6 +1,6 @@
 # spicefast
 
-Boots **Vortex ∇** (the knob arcade rhythm game) on 64-bit spice2x in about **5 seconds** instead of **85**.
+Boots the Vortex triangle game on 64-bit spice2x in about **5 seconds** instead of **85**.
 
 ## Getting started
 
