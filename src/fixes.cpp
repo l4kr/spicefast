@@ -1,0 +1,28 @@
+#include "fixes.h"
+
+Fix fix_camera();
+Fix fix_serial();
+Fix fix_backup();
+Fix fix_warning();
+Fix fix_online();
+Fix fix_wave();
+Fix fix_eventlog();
+Fix fix_loader();
+Fix fix_settle();
+Fix fix_sound();
+Fix fix_propcache();
+Fix fix_cstream();
+Fix fix_mfcache();
+Fix fix_glyph();
+Fix fix_avsmem();
+Fix fix_waveasync();
+Fix fix_outline();
+Fix fix_bootscene();
+Fix fix_sleeps();
+Fix fix_lzprefetch();
+Fix fix_fontasync();
+
+std::vector<Fix> all_fixes() {
+    return {fix_camera(), fix_serial(), fix_backup(), fix_wave(), fix_online(), fix_warning(),
+            fix_eventlog(), fix_loader(), fix_settle(), fix_sound(), fix_propcache(), fix_cstream(), fix_mfcache(), fix_glyph(), fix_avsmem(), fix_waveasync(), fix_outline(), fix_bootscene(), fix_sleeps(), fix_lzprefetch(), fix_fontasync()};
+}

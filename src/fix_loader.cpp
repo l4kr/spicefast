@@ -1,0 +1,117 @@
+#include <windows.h>
+#include <timeapi.h>
+
+#include <cstring>
+
+#include "fixes.h"
+#include "mfcache.h"
+#include "scan.h"
+#include "spicesdk.h"
+
+using ReadyFn = void(__fastcall *)(void *scene);
+
+static ReadyFn ready_orig = nullptr;
+static volatile uint8_t *booting = nullptr;
+static uint8_t ready_offset = 0;
+
+static void __fastcall ready_hook(void *scene) {
+    ready_orig(scene);
+    if (booting && *booting && *reinterpret_cast<int *>(static_cast<uint8_t *>(scene) + ready_offset) == 4) {
+        *booting = 0;
+        timeEndPeriod(1);
+        sound_boot_finished();
+        mfcache_boot_finished();
+        lz_report();
+        lz_prefetch_boot_finished();
+        group_preload_boot_finished();
+        online_update_finished();
+        glyph_report();
+        glyph_flush();
+        outline_flush();
+        splash_finish();
+        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "boot finished, asset loading back to its normal pace");
+    }
+}
+
+static uint8_t *stub_for(const uint8_t *call, const uint8_t *code, size_t len, size_t flag_at, size_t orig_at) {
+    auto mem = near_alloc(call, 24 + len);
+    if (!mem) return nullptr;
+    auto stub = mem + 16;
+    auto slot = reinterpret_cast<void *const *>(rel32_target(call, 2, 6));
+    void *original = *slot;
+    std::memcpy(mem, &stub, 8);
+    std::memcpy(mem + 8, &original, 8);
+    std::memcpy(stub, code, len);
+    auto flag_disp = static_cast<int32_t>(const_cast<const uint8_t *>(booting) - (stub + flag_at + 5));
+    auto orig_disp = static_cast<int32_t>((mem + 8) - (stub + orig_at + 4));
+    std::memcpy(stub + flag_at, &flag_disp, 4);
+    std::memcpy(stub + orig_at, &orig_disp, 4);
+    return mem;
+}
+
+static bool point_call(const char *what, const uint8_t *call, const uint8_t *slot) {
+    if (!slot) return patch_bytes(what, nullptr, nullptr, 0);
+    auto disp = static_cast<int32_t>(slot - (call + 6));
+    return patch_bytes(what, call + 2, &disp, sizeof(disp));
+}
+
+static bool apply(const Module &game) {
+    Pattern loop, poll, done;
+    parse_pattern("48 39 BB ?? ?? ?? ?? 74 ?? 48 8D 8B ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B D0 48 8B CB E8 ?? ?? ?? ?? "
+                  "48 8D 8B ?? ?? ?? ?? E8 ?? ?? ?? ?? B9 0A 00 00 00 FF 15 ?? ?? ?? ?? E9",
+                  loop);
+    parse_pattern("0F 2F C7 77 ?? B9 0A 00 00 00 FF 15 ?? ?? ?? ?? EB ?? 48 8B CE E8 ?? ?? ?? ?? 48 8B D0 48 8D 0D", poll);
+    parse_pattern("C7 43 ?? 04 00 00 00", done);
+    auto at = find_unique(game.text, game.text_size, loop);
+    auto wait = find_unique(game.text, game.text_size, poll);
+    auto ready = warning_ready_callback(game);
+    if (!at || !wait || !ready || at + 9 + static_cast<int8_t>(at[8]) != at + 44) return hook("loader idle wait", nullptr, nullptr, nullptr);
+    auto timeout = find_cstring(game, "GraphicUtility Timeout AddLoadBuff. %s");
+    if (!timeout || rel32_target(wait + 29, 3, 7) != timeout) return hook("loader idle wait", nullptr, nullptr, nullptr);
+    const uint8_t *begin;
+    size_t len;
+    function_of(ready, begin, len);
+    auto set = find_all(begin, len, done);
+    if (set.size() != 1) return hook("loader idle wait", nullptr, nullptr, nullptr);
+    ready_offset = set[0][2];
+
+    auto loader_call = at + 49, poll_call = wait + 10;
+    for (auto call : {loader_call, poll_call}) {
+        auto dll = iat_slot_dll(game, reinterpret_cast<void **>(const_cast<uint8_t *>(rel32_target(call, 2, 6))));
+        if (!dll || _stricmp(dll, "avs2-core.dll") != 0) return hook("loader idle wait", nullptr, nullptr, nullptr);
+    }
+    if (rel32_target(loader_call, 2, 6) != rel32_target(poll_call, 2, 6)) return hook("loader idle wait", nullptr, nullptr, nullptr);
+    int32_t queue;
+    std::memcpy(&queue, at + 3, 4);
+
+    if (!hook("boot end", ready, reinterpret_cast<void *>(ready_hook), reinterpret_cast<void **>(&ready_orig))) return false;
+    if (g_dry_run) return patch_bytes("loader idle wait", loader_call, nullptr, 0) && patch_bytes("load poll wait", poll_call, nullptr, 0);
+
+    auto flag = near_alloc(loader_call, 16);
+    if (!flag) return patch_bytes("loader idle wait", nullptr, nullptr, 0);
+    *flag = 1;
+    booting = flag;
+
+    uint8_t loader_code[] = {
+        0x80, 0x3D, 0, 0, 0, 0, 0x00,
+        0x74, 0x10,
+        0x48, 0x83, 0xBB, 0, 0, 0, 0, 0x00,
+        0x74, 0x01,
+        0xC3,
+        0xB9, 0x00, 0x00, 0x00, 0x00,
+        0xFF, 0x25, 0, 0, 0, 0,
+    };
+    std::memcpy(loader_code + 12, &queue, 4);
+    uint8_t poll_code[] = {
+        0x80, 0x3D, 0, 0, 0, 0, 0x00,
+        0x74, 0x05,
+        0xB9, 0x00, 0x00, 0x00, 0x00,
+        0xFF, 0x25, 0, 0, 0, 0,
+    };
+    auto loader_stub = stub_for(loader_call, loader_code, sizeof(loader_code), 2, 27);
+    auto poll_stub = stub_for(poll_call, poll_code, sizeof(poll_code), 2, 16);
+    timeBeginPeriod(1);
+    return point_call("loader idle wait", loader_call, loader_stub) && point_call("load poll wait", poll_call, poll_stub);
+}
+
+Fix fix_loader() { return {"asset loading hands off without sleeping during boot", apply}; }

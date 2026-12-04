@@ -1,0 +1,10 @@
+out/
+re/
+tools/
+*.obj
+*.pdb
+__pycache__/
+tests/bench_lz.cpp
+tests/probe_prop.cpp
+tests/tscmeasure.cpp
+RELEASE.new.md

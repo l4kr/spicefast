@@ -1,0 +1,354 @@
+#include <windows.h>
+#include <cwchar>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <algorithm>
+#include <memory>
+#include <vector>
+
+#include "MinHook.h"
+#include "spicesdk.h"
+#include "scan.h"
+#include "fixes.h"
+
+static SPICE_SDK_V0 sdk{};
+static bool sdk_ready = false;
+static std::mutex log_mutex;
+static std::vector<std::pair<int, std::string>> pending_logs;
+
+double fb_uptime() {
+    FILETIME created, exited, kernel, user, now;
+    GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+    GetSystemTimePreciseAsFileTime(&now);
+    ULARGE_INTEGER a{created.dwLowDateTime, created.dwHighDateTime}, b{now.dwLowDateTime, now.dwHighDateTime};
+    return (b.QuadPart - a.QuadPart) / 1e7;
+}
+
+void fb_log(int level, const char *fmt, ...) {
+    char msg[1024], buf[1100];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    snprintf(buf, sizeof(buf), "[%.3fs] %s", fb_uptime(), msg);
+    std::lock_guard<std::mutex> lock(log_mutex);
+    if (sdk_ready && sdk.log) {
+        sdk.log(static_cast<SPICE_SDK_LOG_LEVEL>(level), "spicefast", buf);
+    } else {
+        if (pending_logs.size() < 256) pending_logs.emplace_back(level, buf);
+        std::string line = std::string("[spicefast] ") + buf + "\n";
+        OutputDebugStringA(line.c_str());
+    }
+}
+
+bool module_section(HMODULE mod, const char *name, const uint8_t *&start, size_t &size) {
+    auto base = reinterpret_cast<const uint8_t *>(mod);
+    auto dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
+        if (std::strncmp(reinterpret_cast<const char *>(sec->Name), name, 8) == 0) {
+            start = base + sec->VirtualAddress;
+            size = sec->Misc.VirtualSize;
+            return true;
+        }
+    }
+    return false;
+}
+
+Module load_module(const wchar_t *name) {
+    Module m{};
+    m.handle = GetModuleHandleW(name);
+    if (!m.handle) return m;
+    m.base = reinterpret_cast<const uint8_t *>(m.handle);
+    module_section(m.handle, ".text", m.text, m.text_size);
+    module_section(m.handle, ".rdata", m.rdata, m.rdata_size);
+    return m;
+}
+
+const uint8_t *find_cstring(const Module &m, const char *s) {
+    if (!m.rdata) return nullptr;
+    Pattern p;
+    for (const char *c = s; ; c++) {
+        p.bytes.push_back(static_cast<uint8_t>(*c));
+        p.mask.push_back(true);
+        if (!*c) break;
+    }
+    for (auto hit : find_all(m.rdata, m.rdata_size, p)) {
+        if (hit == m.rdata || hit[-1] == 0) return hit;
+    }
+    return nullptr;
+}
+
+struct RipIndex {
+    const uint8_t *text = nullptr;
+    size_t size = 0;
+    std::vector<std::pair<const uint8_t *, const uint8_t *>> refs;
+};
+
+static const RipIndex &rip_index(const Module &m) {
+    static std::mutex index_lock;
+    static std::vector<std::unique_ptr<RipIndex>> indexes;
+    std::lock_guard<std::mutex> g(index_lock);
+    for (auto &ix : indexes)
+        if (ix->text == m.text && ix->size == m.text_size) return *ix;
+    auto ix = std::make_unique<RipIndex>();
+    ix->text = m.text;
+    ix->size = m.text_size;
+    const uint8_t *p = m.text, *end = m.text_size >= 7 ? m.text + m.text_size - 5 : m.text;
+    while (p < end) {
+        auto hit = static_cast<const uint8_t *>(std::memchr(p + 1, 0x8D, size_t(end - p - 1)));
+        if (!hit) break;
+        const uint8_t *q = hit - 1;
+        p = hit;
+        if ((q[0] & 0xF8) != 0x48 && (q[0] & 0xF8) != 0x40) continue;
+        if ((q[2] & 0xC7) != 0x05) continue;
+        ix->refs.emplace_back(rel32_target(q, 3, 7), q);
+    }
+    std::sort(ix->refs.begin(), ix->refs.end());
+    indexes.push_back(std::move(ix));
+    return *indexes.back();
+}
+
+std::vector<const uint8_t *> find_rip_refs(const Module &m, const uint8_t *target) {
+    std::vector<const uint8_t *> refs;
+    if (!m.text || !target) return refs;
+    const RipIndex &ix = rip_index(m);
+    auto it = std::lower_bound(ix.refs.begin(), ix.refs.end(), std::make_pair(target, static_cast<const uint8_t *>(nullptr)));
+    for (; it != ix.refs.end() && it->first == target; ++it) refs.push_back(it->second);
+    return refs;
+}
+
+bool in_text(const Module &m, const uint8_t *p, size_t len) {
+    return m.text && p >= m.text && p + len <= m.text + m.text_size;
+}
+
+bool in_rdata(const Module &m, const uint8_t *p, size_t len) {
+    return m.rdata && p >= m.rdata && p + len <= m.rdata + m.rdata_size;
+}
+
+bool function_of(const uint8_t *p, const uint8_t *&begin, size_t &len) {
+    DWORD64 image = 0;
+    auto rf = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(p), &image, nullptr);
+    if (!rf) return false;
+    begin = reinterpret_cast<const uint8_t *>(image + rf->BeginAddress);
+    len = rf->EndAddress - rf->BeginAddress;
+    return true;
+}
+
+const char *iat_slot_dll(const Module &m, void **slot) {
+    auto base = m.base;
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + reinterpret_cast<const IMAGE_DOS_HEADER *>(base)->e_lfanew);
+    auto &dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return nullptr;
+    for (auto imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR *>(base + dir.VirtualAddress); imp->Name; imp++) {
+        auto slots = reinterpret_cast<void **>(const_cast<uint8_t *>(base) + imp->FirstThunk);
+        for (size_t i = 0; slots[i]; i++) {
+            if (&slots[i] == slot) return reinterpret_cast<const char *>(base + imp->Name);
+        }
+    }
+    return nullptr;
+}
+
+void **find_iat_slot(const Module &m, const char *dll, const char *func) {
+    auto base = m.base;
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + reinterpret_cast<const IMAGE_DOS_HEADER *>(base)->e_lfanew);
+    auto &dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return nullptr;
+    for (auto imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR *>(base + dir.VirtualAddress); imp->Name; imp++) {
+        if (_stricmp(reinterpret_cast<const char *>(base + imp->Name), dll) != 0) continue;
+        auto names = reinterpret_cast<const IMAGE_THUNK_DATA *>(base + imp->OriginalFirstThunk);
+        auto slots = reinterpret_cast<void **>(const_cast<uint8_t *>(base) + imp->FirstThunk);
+        for (size_t i = 0; names[i].u1.AddressOfData; i++) {
+            if (IMAGE_SNAP_BY_ORDINAL(names[i].u1.Ordinal)) continue;
+            auto byname = reinterpret_cast<const IMAGE_IMPORT_BY_NAME *>(base + names[i].u1.AddressOfData);
+            if (strcmp(reinterpret_cast<const char *>(byname->Name), func) == 0) return &slots[i];
+        }
+    }
+    return nullptr;
+}
+
+bool g_dry_run = false;
+std::vector<std::pair<std::string, const void *>> g_planned;
+
+bool hook(const char *what, const void *target, void *detour, void **original) {
+    if (!target) {
+        fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "%s: code not found in this game version, skipped", what);
+        return false;
+    }
+    if (g_dry_run) {
+        g_planned.emplace_back(what, target);
+        return true;
+    }
+    auto t = const_cast<void *>(target);
+    if (MH_CreateHook(t, detour, original) != MH_OK || MH_QueueEnableHook(t) != MH_OK) {
+        fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "%s: hook failed, skipped", what);
+        return false;
+    }
+    return true;
+}
+
+void install() {
+    static bool done = false;
+    if (done && !g_dry_run) return;
+    done = true;
+    MH_STATUS mh = g_dry_run ? MH_OK : MH_Initialize();
+    if (mh != MH_OK && mh != MH_ERROR_ALREADY_INITIALIZED) {
+        fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "MinHook init failed, nothing applied");
+        return;
+    }
+    Module game = load_module(L"soundvoltex.dll");
+    if (!game.handle) {
+        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "soundvoltex.dll not loaded, inactive");
+        return;
+    }
+    int applied = 0, total = 0;
+    for (auto fix : all_fixes()) {
+        total++;
+        if (fix.apply(game)) {
+            applied++;
+            fb_log(SPICE_SDK_LOG_LEVEL_INFO, "%s: on", fix.name);
+        }
+    }
+    if (!g_dry_run) trace_install(game);
+    if (!g_dry_run && MH_ApplyQueued() != MH_OK) {
+        fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "hooks could not be enabled");
+    }
+    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "%d of %d boot fixes active", applied, total);
+}
+
+static void __cdecl on_destroy() {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    sdk_ready = false;
+}
+
+SPICE_SDK_ENTRY_POINT spice_sdk_entry_point(spice_sdk_init_func *init) {
+    sdk.size = sizeof(sdk);
+    if (init(0, on_destroy, &sdk) != SPICE_SDK_STATUS_SUCCESS) return 0;
+    std::lock_guard<std::mutex> lock(log_mutex);
+    sdk_ready = sdk.log != nullptr;
+    if (sdk.log) for (auto &l : pending_logs) sdk.log(static_cast<SPICE_SDK_LOG_LEVEL>(l.first), "spicefast", l.second.c_str());
+    pending_logs.clear();
+    return 1;
+}
+
+BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        wchar_t name[64];
+        swprintf(name, 64, L"Local\\spicefast-%lu", GetCurrentProcessId());
+        CreateMutexW(nullptr, FALSE, name);
+        if (GetLastError() == ERROR_ALREADY_EXISTS) return TRUE;
+        splash_start();
+        if (GetModuleHandleW(L"soundvoltex.dll")) install();
+        else install_spice_side();
+    }
+    return TRUE;
+}
+
+bool patch_iat(void **slot, void *fn, void **original) {
+    if (g_dry_run) {
+        g_planned.emplace_back("iat", slot);
+        return slot != nullptr;
+    }
+    DWORD old;
+    if (!slot || !VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old)) return false;
+    *original = *slot;
+    *slot = fn;
+    VirtualProtect(slot, sizeof(void *), old, &old);
+    return true;
+}
+
+bool is_entry(const uint8_t *fn) {
+    const uint8_t *begin;
+    size_t len;
+    if (!function_of(fn, begin, len) || begin != fn) return false;
+    DWORD64 image = 0;
+    auto rf = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(fn), &image, nullptr);
+    auto info = reinterpret_cast<const uint8_t *>(image + rf->UnwindData);
+    return !((info[0] >> 3) & UNW_FLAG_CHAININFO);
+}
+
+uint8_t *near_alloc(const void *target, size_t size) {
+    static uint8_t *block = nullptr;
+    static size_t used = 0;
+    static const size_t block_size = 0x1000;
+    size = (size + 15) & ~size_t(15);
+    auto t = reinterpret_cast<uintptr_t>(target);
+    auto reachable = [&](uintptr_t p) { return p + block_size - t < 0x7FF00000 || t - p < 0x7FF00000; };
+    if (!block || used + size > block_size || !reachable(reinterpret_cast<uintptr_t>(block))) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        uintptr_t gran = si.dwAllocationGranularity;
+        uint8_t *found = nullptr;
+        auto try_at = [&](uintptr_t a) {
+            found = static_cast<uint8_t *>(VirtualAlloc(reinterpret_cast<void *>(a), block_size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+            return found != nullptr;
+        };
+        MEMORY_BASIC_INFORMATION mbi;
+        for (uintptr_t a = t & ~(gran - 1); !found && reachable(a) && VirtualQuery(reinterpret_cast<void *>(a), &mbi, sizeof(mbi));) {
+            auto base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            if (mbi.State == MEM_FREE) {
+                auto start = (base + gran - 1) & ~(gran - 1);
+                if (start + block_size <= base + mbi.RegionSize && reachable(start) && try_at(start)) break;
+            }
+            a = base + mbi.RegionSize;
+        }
+        for (uintptr_t a = t & ~(gran - 1); !found && a > gran && reachable(a) && VirtualQuery(reinterpret_cast<void *>(a), &mbi, sizeof(mbi));) {
+            auto base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            if (mbi.State == MEM_FREE) {
+                auto start = (base + mbi.RegionSize - block_size) & ~(gran - 1);
+                if (start >= base && reachable(start) && try_at(start)) break;
+            }
+            auto alloc = mbi.State == MEM_FREE ? base : reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+            if (alloc < gran) break;
+            a = (alloc - 1) & ~(gran - 1);
+        }
+        if (!found) return nullptr;
+        block = found;
+        used = 0;
+    }
+    auto p = block + used;
+    used += size;
+    return p;
+}
+
+uint8_t *near_jump(const void *from, const void *to) {
+    auto p = near_alloc(from, 14);
+    if (!p) return nullptr;
+    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    std::memcpy(p, jmp, 6);
+    std::memcpy(p + 6, &to, 8);
+    return p;
+}
+
+bool redirect_call(const char *what, const uint8_t *call, const void *to) {
+    if (!call || call[0] != 0xE8) return patch_bytes(what, nullptr, nullptr, 0);
+    if (g_dry_run) return patch_bytes(what, call, nullptr, 0);
+    auto thunk = near_jump(call, to);
+    if (!thunk) return patch_bytes(what, nullptr, nullptr, 0);
+    auto disp = static_cast<int32_t>(thunk - (call + 5));
+    return patch_bytes(what, call + 1, &disp, sizeof(disp));
+}
+
+bool patch_bytes(const char *what, const uint8_t *at, const void *bytes, size_t len) {
+    if (!at) {
+        fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "%s: code not found in this game version, skipped", what);
+        return false;
+    }
+    if (g_dry_run) {
+        g_planned.emplace_back(what, at);
+        return true;
+    }
+    auto p = const_cast<uint8_t *>(at);
+    DWORD old;
+    if (!VirtualProtect(p, len, PAGE_EXECUTE_READWRITE, &old)) return false;
+    std::memcpy(p, bytes, len);
+    VirtualProtect(p, len, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, len);
+    return true;
+}
