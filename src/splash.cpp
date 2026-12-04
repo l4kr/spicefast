@@ -37,6 +37,7 @@ struct Surface {
     bool logged = false;
     bool is_main = false;
     bool building = false;
+    bool caption = false, next_caption = false;
     int next_w = 0, next_h = 0;
     std::vector<uint32_t> next;
     std::atomic<bool> next_ready{false};
@@ -49,7 +50,9 @@ static std::atomic<bool> art_ready{false};
 static Art title_bg, chara_left, chara_right, sub_bg, fallback;
 static std::vector<Layer> layers;
 static Surface main_surface, sub_surface;
-static double expected = 20.0;
+static BarPace pace(20.0);
+static std::atomic<bool> caching_requested{false};
+static bool caching_shown = false;
 static std::wstring timing_file;
 static LARGE_INTEGER freq, t0;
 static double finish_at = -1.0;
@@ -66,8 +69,6 @@ static double now() {
     QueryPerformanceCounter(&t);
     return double(t.QuadPart - t0.QuadPart) / freq.QuadPart;
 }
-
-static double boot_progress(double t) { return std::min(0.95, 0.95 * t / expected); }
 
 struct Found {
     RECT main{}, sub{};
@@ -193,7 +194,7 @@ static void draw_caption(std::vector<uint32_t> &frame, int w, int h, const wchar
     DeleteDC(dc);
 }
 
-static std::vector<uint32_t> build_main(int w, int h) {
+static std::vector<uint32_t> build_main(int w, int h, bool caption) {
     std::vector<uint32_t> frame(size_t(w) * h, 0x050a06);
     double sx = double(w) / design_w, sy = double(h) / design_h;
     for (auto &l : layers)
@@ -210,7 +211,7 @@ static std::vector<uint32_t> build_main(int w, int h) {
             p = mix(p, 0x020604, t);
         }
     }
-    if (first_boot) draw_caption(frame, w, h, L"Caching...");
+    if (caption) draw_caption(frame, w, h, L"Caching...");
     return frame;
 }
 
@@ -222,7 +223,7 @@ static std::vector<uint32_t> build_sub(int w, int h) {
 
 static DWORD WINAPI build_thread(LPVOID param) {
     auto &s = *static_cast<Surface *>(param);
-    s.next = s.is_main ? build_main(s.next_w, s.next_h) : build_sub(s.next_w, s.next_h);
+    s.next = s.is_main ? build_main(s.next_w, s.next_h, s.next_caption) : build_sub(s.next_w, s.next_h);
     s.next_ready = true;
     return 0;
 }
@@ -286,19 +287,24 @@ static void present(Surface &s, const RECT &r, BYTE alpha, double p, bool is_mai
         s.next_ready = false;
         if (s.next_w == w && s.next_h == h) {
             s.frame.swap(s.next);
+            s.caption = s.next_caption;
             s.with_art = true;
             s.shown = -1;
         }
     }
+    bool caption = is_main && (first_boot || caching_shown);
+    if (s.with_art && !s.building && s.caption != caption) s.with_art = false;
     if (!s.with_art && !s.building && art_ready) {
         s.building = true;
         s.is_main = is_main;
+        s.next_caption = caption;
         s.next_w = w;
         s.next_h = h;
         if (HANDLE th = CreateThread(nullptr, 0, build_thread, &s, 0, nullptr)) CloseHandle(th);
         else {
             s.building = false;
-            s.frame = is_main ? build_main(w, h) : build_sub(w, h);
+            s.frame = is_main ? build_main(w, h, caption) : build_sub(w, h);
+            s.caption = caption;
             s.with_art = true;
             s.shown = -1;
         }
@@ -348,7 +354,11 @@ static void tick() {
     Found found;
     EnumWindows(find_game, reinterpret_cast<LPARAM>(&found));
     if (found.dialog && !aborted.exchange(true)) fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "a message box opened during boot; loading screen closed so it shows");
-    if (finish_at < 0 && !finished && t > std::max(15.0, expected * 3) && !aborted.exchange(true))
+    if (caching_requested && !caching_shown && finish_at < 0) {
+        caching_shown = true;
+        pace.caching(t);
+    }
+    if (finish_at < 0 && !finished && t > pace.give_up() && !aborted.exchange(true))
         fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "boot is taking unusually long; loading screen closed");
     if (aborted) {
         close_all();
@@ -356,10 +366,10 @@ static void tick() {
     }
     if (finished && finish_at < 0) {
         finish_at = t;
-        progress_at_finish = boot_progress(t);
-        save_timing(t);
+        progress_at_finish = pace.at(t);
+        if (keep_boot_time(first_boot, caching_requested)) save_timing(t);
     }
-    double p = boot_progress(t);
+    double p = pace.at(t);
     BYTE alpha = 255;
     if (finish_at >= 0) {
         double d = t - finish_at;
@@ -432,7 +442,7 @@ static DWORD WINAPI splash_thread(LPVOID) {
         SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
         timing_file = dir + L"boot_seconds.txt";
         BootTiming timing = read_boot_timing(timing_file);
-        expected = timing.expected;
+        pace = BarPace(timing.expected);
         first_boot = timing.first;
     }
     WNDCLASSW wc{};
@@ -473,3 +483,8 @@ void splash_start() {
 void splash_finish() { finished = true; }
 
 void splash_abort() { aborted = true; }
+
+void splash_caching(const char *what) {
+    if (finished || caching_requested.exchange(true)) return;
+    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "caching %s; the loading screen says Caching...", what);
+}

@@ -57,6 +57,7 @@ static uint64_t __fastcall calibrate_hook(TickFn qpc, uint64_t freq) {
             return cached;
         }
     }
+    splash_caching("the CPU clock rate");
     uint64_t v = calibrate_orig(qpc, freq);
     if (FILE *f = path.empty() ? nullptr : _wfopen(path.c_str(), L"w")) {
         fprintf(f, "%llx %llu\n", key, v);

@@ -158,6 +158,7 @@ static void load_hid_cache() {
 }
 
 static void save_hid_entry(const std::wstring &key, const std::wstring &value) {
+    splash_caching("input device names");
     FILE *f = _wfopen(hid_cache_file().c_str(), L"at, ccs=UTF-8");
     if (!f) return;
     fwprintf(f, L"%ls\t%ls\n", key.c_str(), value.c_str());

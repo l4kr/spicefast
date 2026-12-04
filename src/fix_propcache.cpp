@@ -191,6 +191,7 @@ static int __cdecl memsize_hook(void *reader, int file, DWORD *a, DWORD *b, DWOR
         if (c) *c = rec.c;
         return rec.result;
     }
+    if (!hit) splash_caching("game data");
     int r = memsize_orig(reader, file, a, b, c);
     SizeRecord now{magic, st.filesize, st.mtime, r, present, a ? *a : 0, b ? *b : 0, c ? *c : 0};
     if (hit) {
@@ -302,6 +303,7 @@ static void *__cdecl load_hook(const char *path, uint32_t flags, void *buf, uint
             fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "cached %s did not load, reading the original", path);
         }
     }
+    splash_caching("game data");
     void *prop = load_orig(path, flags, buf, size);
     if (prop) {
         remember(path, st, prop, size);

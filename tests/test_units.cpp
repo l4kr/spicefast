@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -223,12 +224,50 @@ static void test_boot_timing() {
     DeleteFileW(file.c_str());
 }
 
+static void test_bar_pace() {
+    BarPace warm(5.0);
+    check(warm.at(0) == 0.0, "the bar starts empty");
+    check(warm.at(5.0) > 0.949 && warm.at(5.0) < 0.951, "the bar reaches 95% at the expected time");
+    check(warm.at(30.0) <= 0.95, "the bar never passes 95% before the game is ready");
+    check(warm.give_up() == 15.0, "a warm boot gives up on the loading screen after 15 s");
+
+    BarPace pace(5.0);
+    double before = pace.at(2.0);
+    pace.caching(2.0);
+    check(std::abs(pace.at(2.0) - before) < 1e-9, "the bar does not jump when caching starts");
+    double last = 0;
+    bool forward = true;
+    for (double t = 0; t < 40; t += 0.1) {
+        double p = pace.at(t >= 2.0 ? t : 2.0);
+        forward = forward && p + 1e-9 >= last;
+        last = p;
+    }
+    check(forward, "the bar never moves backwards while caching");
+    check(pace.at(10.0) < 0.8, "while caching the bar slows down instead of stalling at 95%");
+    check(pace.at(20.0) > 0.949, "a caching boot fills the bar by the first-launch time");
+    check(pace.give_up() >= 60.0, "a caching boot keeps the loading screen up as long as a first launch");
+
+    double mid = pace.at(6.0);
+    pace.caching(6.0);
+    check(std::abs(pace.at(6.0) - mid) < 1e-9 && std::abs(pace.at(20.0) - 0.95) < 1e-6, "more caching in the same boot changes nothing");
+
+    BarPace first(20.0);
+    double p3 = first.at(3.0);
+    first.caching(3.0);
+    check(std::abs(first.at(3.0) - p3) < 1e-9 && std::abs(first.at(12.0) - BarPace(20.0).at(12.0)) < 1e-9, "a first launch is already paced for caching");
+
+    check(keep_boot_time(true, true), "the first launch records its time");
+    check(keep_boot_time(false, false), "a normal boot records its time");
+    check(!keep_boot_time(false, true), "a boot that cached keeps the earlier time so the next boot is paced right");
+}
+
 int main() {
     test_eventlog();
     test_s3p();
     test_prune();
     test_hook_arg();
     test_boot_timing();
+    test_bar_pace();
     if (failures == 0) std::printf("units: all tests passed\n");
     return failures == 0 ? 0 : 1;
 }

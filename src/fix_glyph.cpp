@@ -220,6 +220,7 @@ static DWORD WINAPI glyph_hook(HDC dc, UINT ch, UINT format, LPGLYPHMETRICS gm, 
         return r;
     }
     misses++;
+    splash_caching("font glyphs");
     Entry e;
     e.key = key;
     e.result = r;

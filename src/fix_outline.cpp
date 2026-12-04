@@ -129,6 +129,7 @@ static bool __fastcall render_hook(Canvas *c, HFONT font, uint32_t ch, int outli
         hits++;
         return true;
     }
+    if (!hit) splash_caching("outlined text");
     bool r = render_orig(c, font, ch, outline, extra, out);
     if (!r || out[0] < 0 || out[1] < 0 || out[0] > c->w || out[1] > c->h) return r;
     auto px = region(c, out[0], out[1]);

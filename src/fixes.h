@@ -51,6 +51,7 @@ void outline_flush();
 void splash_start();
 void splash_finish();
 void splash_abort();
+void splash_caching(const char *what);
 void trace_install(const Module &game);
 void install_tsc();
 class LzPrefetch;

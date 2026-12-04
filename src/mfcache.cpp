@@ -445,6 +445,7 @@ static HRESULT WINAPI create_hook(IMFByteStream *stream, IMFAttributes *attrs, I
     }
     proxied++;
     mark_used(c.hash, c.size);
+    splash_caching("sounds");
     *out = new Recorder(real, c.hash, c.size);
     return hr;
 }
