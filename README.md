@@ -4,26 +4,13 @@ Boots the Vortex triangle game on 64-bit spice2x in about **5 seconds** instead 
 
 ## Getting started
 
-1. Grab `spicefast.zip` from the [Releases](https://github.com/l4kr/spicefast/releases) page (it has `spicefast.exe` and `spicefast.dll` inside).
-2. Unzip it and drag both files into your game folder, right next to `spice64.exe`.
-3. Double-click `spicefast.exe` instead of `spice64.exe`. It'll ask for admin (UAC), same as spice does.
+1. Grab `spicefast.zip` from [Releases](https://github.com/l4kr/spicefast/releases).
+2. Unzip it and drag `spicefast.exe` and `spicefast.dll` into your game folder, right next to `spice64.exe`.
+3. Launch `spicefast.exe` instead of `spice64.exe` — your spice setup and args work the same. If Windows SmartScreen pops up, click **More info** → **Run anyway** (the exe isn't signed).
 
-**First launch** takes around 20 seconds and the loading screen will say **"Caching..."**. Every boot after that takes about 5 seconds.
+**First launch** says **"Caching..."** and takes ~20 s; every boot after that is ~5 s.
 
-While it loads, you'll see a loading screen with a progress bar on both the main screen and the sub screen — built from your own game files — instead of a black screen. This only shows when the game runs windowed.
-
-**To uninstall:** delete `spicefast.exe`, `spicefast.dll`, and the `%LOCALAPPDATA%\spicefast` folder.
-
-## Heads up
-
-- **Windows SmartScreen / antivirus:** SmartScreen will probably pop up *"Windows protected your PC"* because the exe isn't signed — click **More info** → **Run anyway**. Some antivirus tools may also flag it because it loads a DLL into spice, which is how the mod works.
-- **Your spice setup stays as-is:** `spicecfg` settings don't change; spicefast just starts spice for you. Any arguments you pass after `spicefast.exe` go straight to spice, and pointing a shortcut or launcher at `spicefast.exe` works too.
-- **No console window:** spice's console stays hidden, and its output still gets written to `log.txt`.
-- **64-bit spice2x only:** requires `spice64.exe`.
-- **Keeping the files somewhere else:** pass the path to `spice64.exe` as the first argument. If the two files aren't next to `spice64.exe`, their folder path can't have spaces.
-- **Cache folder:** caches go in `%LOCALAPPDATA%\spicefast` (about 350 MB, mostly decoded sounds). Nothing in your game folder gets written. It's safe to delete — the next launch just rebuilds it and says *"Caching..."* again.
-- **Startup errors:** if the game hits an error on startup (like an unreachable server) or opens a message box, the loading screen closes right away so you can see it.
-- **Game updates:** every speedup finds its spot in the game by signature. If an update moves something, that one speedup turns itself off and the game boots normally, just a bit slower. spice's `log.txt` says which one.
+**Uninstall:** delete `spicefast.exe`, `spicefast.dll`, and `%LOCALAPPDATA%\spicefast`.
 
 ## How it works
 
