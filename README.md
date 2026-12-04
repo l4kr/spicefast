@@ -1,6 +1,6 @@
 # spicefast
 
-Boots the Vortex triangle game on 64-bit spice2x in about **5 seconds** instead of **85**.
+Cuts boot time for the Vortex triangle game on 64-bit spice2x by about **94%**.
 
 ## Getting started
 
@@ -8,13 +8,15 @@ Boots the Vortex triangle game on 64-bit spice2x in about **5 seconds** instead 
 2. Unzip it and drag `spicefast.exe` and `spicefast.dll` into your game folder, right next to `spice64.exe`.
 3. Launch `spicefast.exe` instead of `spice64.exe` — your spice setup and args work the same. If Windows SmartScreen pops up, click **More info** → **Run anyway** (the exe isn't signed).
 
-**First launch** says **"Caching..."** and takes ~20 s; every boot after that is ~5 s.
+**First launch** says **"Caching..."** and takes a bit longer while it builds the cache; every boot after that gets the full speedup.
+
+*Measured on an NVMe SSD (~85 s down to ~5 s) — your times will vary with your drive.*
 
 **Uninstall:** delete `spicefast.exe`, `spicefast.dll`, and `%LOCALAPPDATA%\spicefast`.
 
 ## How it works
 
-*(The part nobody reads.)*
+*(The part nobody reads. Times below are from that NVMe setup.)*
 
 spicefast starts `spice64.exe` with `spicefast.dll` loaded in, then cuts out idle waits, skips redundant checks, and caches the heavy startup work that otherwise runs from scratch every boot.
 
