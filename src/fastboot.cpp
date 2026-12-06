@@ -15,6 +15,7 @@
 #include "spicesdk.h"
 #include "scan.h"
 #include "fixes.h"
+#include "launch_args.h"
 
 static SPICE_SDK_V0 sdk{};
 static bool sdk_ready = false;
@@ -243,6 +244,7 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
         swprintf(name, 64, L"Local\\spicefast-%lu", GetCurrentProcessId());
         CreateMutexW(nullptr, FALSE, name);
         if (GetLastError() == ERROR_ALREADY_EXISTS) return TRUE;
+        if (is_utility_cmdline(GetCommandLineW())) return TRUE;
         splash_start();
         if (GetModuleHandleW(L"soundvoltex.dll")) install();
         else install_spice_side();

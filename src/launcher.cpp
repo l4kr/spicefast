@@ -2,6 +2,7 @@
 
 #include <string>
 
+#include "instance_lock.h"
 #include "launch_args.h"
 
 static std::wstring folder_of(const std::wstring &path) {
@@ -44,23 +45,56 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::wstring spice = here + L"\\spice64.exe";
     int first = 1;
-    if (argc > 1 && exists(argv[1]) && _wcsicmp(argv[1] + wcslen(argv[1]) - 4, L".exe") == 0) {
+    if (argc > 1 && exists(argv[1]) && wcslen(argv[1]) >= 4 && _wcsicmp(argv[1] + wcslen(argv[1]) - 4, L".exe") == 0) {
         spice = argv[1];
         first = 2;
     }
-    if (!exists(spice)) return fail(L"spice64.exe not found. Put this launcher next to spice64.exe, or pass the path to spice64.exe as the first argument.");
+    if (!exists(spice)) {
+        LocalFree(argv);
+        return fail(L"spice64.exe not found. Put this launcher next to spice64.exe, or pass the path to spice64.exe as the first argument.");
+    }
 
-    std::wstring hook = hook_arg(dll, folder_of(spice));
-    if (hook.empty()) return fail(L"Put spicefast next to spice64.exe, or in a folder whose path has no spaces.");
+    bool utility = is_utility_launch(argc, const_cast<const wchar_t *const *>(argv), first);
+    std::wstring dir = folder_of(spice);
+    if (utility) {
+        std::wstring cmd = quote(spice);
+        for (int i = first; i < argc; i++) cmd += L" " + quote(argv[i]);
+        LocalFree(argv);
+        STARTUPINFOW si{sizeof(si)};
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(spice.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi))
+            return fail(L"spice64.exe could not be started.");
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return 0;
+    }
+
+    InstanceLock lock;
+    if (lock.acquire(instance_lock_name(spice)) && lock.already_running()) {
+        LocalFree(argv);
+        DWORD pid = lock.existing_pid(2000);
+        if (pid != 0) focus_process_window(pid);
+        return 0;
+    }
+
+    std::wstring hook = hook_arg(dll, dir);
+    if (hook.empty()) {
+        lock.mark_failed();
+        LocalFree(argv);
+        return fail(L"Put spicefast next to spice64.exe, or in a folder whose path has no spaces.");
+    }
     std::wstring cmd = quote(spice) + L" -k " + hook;
     for (int i = first; i < argc; i++) cmd += L" " + quote(argv[i]);
     LocalFree(argv);
 
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
-    std::wstring dir = folder_of(spice);
-    if (!CreateProcessW(spice.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi))
+    if (!CreateProcessW(spice.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi)) {
+        lock.mark_failed();
         return fail(L"spice64.exe could not be started.");
+    }
+    lock.publish_pid(pi.dwProcessId);
+    lock.share_with(pi.hProcess);
 
     size_t bytes = (dll.size() + 1) * sizeof(wchar_t);
     void *remote = VirtualAllocEx(pi.hProcess, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

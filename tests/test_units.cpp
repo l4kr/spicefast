@@ -9,8 +9,10 @@
 #include "../src/boot_timing.h"
 #include "../src/cache_prune.h"
 #include "../src/eventlog_cache.h"
+#include "../src/instance_lock.h"
 #include "../src/launch_args.h"
 #include "../src/s3p.h"
+#include "../src/splash_layout.h"
 
 static int failures = 0;
 
@@ -261,6 +263,203 @@ static void test_bar_pace() {
     check(!keep_boot_time(false, true), "a boot that cached keeps the earlier time so the next boot is paced right");
 }
 
+static void test_utility_launch() {
+    const wchar_t *normal[] = {L"spicefast.exe", L"-w", L"-ea"};
+    check(!is_utility_launch(3, normal, 1), "normal game flags are not utility launches");
+    const wchar_t *avs_cfg[] = {L"spicefast.exe", L"-v", L"prop/avs-config.xml"};
+    check(!is_utility_launch(3, avs_cfg, 1), "-v AVS config path is a normal game launch");
+    const wchar_t *heap[] = {L"spicefast.exe", L"-h", L"1073741824"};
+    check(!is_utility_launch(3, heap, 1), "-h heap size is a normal game launch");
+    const wchar_t *ignored_flags[] = {L"spicefast.exe", L"-help", L"--help", L"-version", L"--version", L"-?"};
+    check(!is_utility_launch(6, ignored_flags, 1), "unsupported help and version flags stay on the normal launch path");
+    const wchar_t *bare[] = {L"spicefast.exe", L"cfg"};
+    check(!is_utility_launch(2, bare, 1), "bare cfg without a leading dash is not a utility launch");
+    const wchar_t *cfg[] = {L"spicefast.exe", L"-cfg"};
+    check(is_utility_launch(2, cfg, 1), "-cfg is a utility launch");
+    const wchar_t *cfg_double[] = {L"spicefast.exe", L"--cfg"};
+    check(is_utility_launch(2, cfg_double, 1), "--cfg is a utility launch");
+    const wchar_t *cfg_upper[] = {L"spicefast.exe", L"spice64.exe", L"--CFG"};
+    check(is_utility_launch(3, cfg_upper, 2), "--CFG is matched case-insensitively");
+    const wchar_t *ignored[] = {L"-cfg", L"-w"};
+    check(!is_utility_launch(2, ignored, 1), "arguments before first are ignored");
+    check(!is_utility_cmdline(L"\"C:\\Games\\My Game\\spice64.exe\" -w -v prop/avs-config.xml -h 536870912 -k spicefast.dll"),
+          "normal command line with -v and -h is not a utility launch");
+    check(is_utility_cmdline(L"\"C:\\Games\\My Game\\spice64.exe\" -cfg -k spicefast.dll"), "command line with -cfg is detected as utility");
+    check(is_utility_cmdline(L"\"C:\\Games\\My Game\\spice64.exe\" --cfg -k spicefast.dll"), "command line with --cfg is detected as utility");
+    check(!is_utility_cmdline(L"\"C:\\Games\\-cfg\\spice64.exe\" -w"), "executable path containing -cfg is ignored");
+}
+
+static void test_instance_lock_name() {
+    auto a = instance_lock_name(L"C:\\Games\\Vortex\\spice64.exe");
+    auto b = instance_lock_name(L"c:\\games\\vortex\\spice64.exe");
+    auto c = instance_lock_name(L"C:/Games/Vortex/./spice64.exe");
+    auto d = instance_lock_name(L"C:\\Games\\Other\\spice64.exe");
+    check(a.rfind(L"Local\\spicefast-run-", 0) == 0, "instance lock uses a Local named object");
+    check(a == b, "instance lock ignores path case");
+    check(a == c, "instance lock normalizes slashes and dot segments");
+    check(a != d, "different game folders get separate locks");
+}
+
+static void test_instance_lock() {
+    wchar_t name[96];
+    swprintf(name, 96, L"Local\\spicefast-test-%lu-%llu", GetCurrentProcessId(), static_cast<unsigned long long>(GetTickCount64()));
+
+    InstanceLock first;
+    check(first.acquire(name) && !first.already_running(), "first launch owns the lock");
+    first.publish_pid(42424);
+
+    {
+        InstanceLock second;
+        check(second.acquire(name) && second.already_running(), "second launch sees the game is already starting or running");
+        check(second.existing_pid(100) == 42424, "second launch reads the running game PID");
+    }
+
+    wchar_t cmd[] = L"cmd.exe /c exit 0";
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    bool spawned = CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi) != 0;
+    check(spawned, "test helper process spawned");
+    if (spawned) {
+        first.publish_pid(pi.dwProcessId);
+        check(first.share_with(pi.hProcess), "lock handle duplicates into the child process");
+        first.release();
+
+        {
+            InstanceLock while_alive;
+            check(while_alive.acquire(name) && while_alive.already_running(), "lock stays held after launcher exits while child lives");
+            check(while_alive.existing_pid(100) == pi.dwProcessId, "waiting launch still sees the child PID");
+        }
+
+        TerminateProcess(pi.hProcess, 0);
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+
+        InstanceLock after_exit;
+        check(after_exit.acquire(name) && !after_exit.already_running(), "lock clears automatically when the child exits or is killed");
+    }
+
+    wchar_t fail_name[96];
+    swprintf(fail_name, 96, L"Local\\spicefast-fail-%lu-%llu", GetCurrentProcessId(), static_cast<unsigned long long>(GetTickCount64()));
+    InstanceLock broken;
+    check(broken.acquire(fail_name) && !broken.already_running(), "failed launch initially holds the lock");
+    broken.mark_failed();
+    InstanceLock observer;
+    check(observer.acquire(fail_name) && observer.already_running(), "concurrent launch sees the mapping");
+    check(observer.existing_pid(2000) == 0, "a marked-failed launch returns 0 without waiting");
+}
+
+static bool same(const RECT &a, const RECT &b) { return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom; }
+
+static bool empty(const RECT &r) { return r.right <= r.left || r.bottom <= r.top; }
+
+static void test_game_windows() {
+    RECT portrait{100, 0, 1180, 1920}, landscape{0, 0, 1920, 1080}, small_land{0, 0, 1280, 720}, tiny{0, 0, 300, 200};
+    GameWindows one_land = classify_game_windows({landscape});
+    check(same(one_land.main, landscape) && empty(one_land.sub), "a single landscape game window gets the loading screen with art");
+    GameWindows one_port = classify_game_windows({portrait});
+    check(same(one_port.main, portrait) && empty(one_port.sub), "a single portrait game window gets the loading screen with art");
+    GameWindows both = classify_game_windows({landscape, portrait});
+    check(same(both.main, portrait) && same(both.sub, landscape) && both.main_index == 1 && both.sub_index == 0,
+          "with a portrait and a landscape window the portrait one is the main screen");
+    RECT small_port{0, 0, 720, 1280};
+    GameWindows smaller_main = classify_game_windows({landscape, small_port});
+    check(smaller_main.main_index == 1 && smaller_main.sub_index == 0,
+          "a smaller portrait main window still beats a larger landscape subscreen");
+    HWND iconic_main = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 100, 100, 500, 900, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (iconic_main) {
+        ShowWindow(iconic_main, SW_SHOWMINNOACTIVE);
+        RECT normal_rect{};
+        bool got = IsIconic(iconic_main) && window_normal_or_current_rect(iconic_main, normal_rect);
+        GameWindows with_iconic = classify_game_windows({landscape, normal_rect});
+        check(got && with_iconic.main_index == 1 && with_iconic.sub_index == 0,
+              "a minimized portrait main window still beats a visible landscape subscreen");
+        DestroyWindow(iconic_main);
+    } else {
+        check(false, "minimized window test could create a window");
+    }
+    GameWindows with_tiny = classify_game_windows({tiny, landscape});
+    check(same(with_tiny.main, landscape) && empty(with_tiny.sub) && with_tiny.main_index == 1 && with_tiny.sub_index == -1,
+          "tiny windows are never covered");
+    GameWindows two_land = classify_game_windows({small_land, landscape});
+    check(same(two_land.main, landscape) && same(two_land.sub, small_land) && two_land.main_index == 1 && two_land.sub_index == 0,
+          "with two landscape windows the larger one is the main screen");
+    GameWindows none = classify_game_windows({});
+    check(empty(none.main) && empty(none.sub) && none.main_index == -1 && none.sub_index == -1,
+          "before the game opens a window nothing is classified");
+}
+
+static void test_exclusive_fullscreen() {
+    RECT monitor{0, 0, 2560, 1440}, window{100, 100, 1180, 1300};
+    check(!exclusive_fullscreen(monitor, monitor, false), "borderless fullscreen keeps the loading screen");
+    check(exclusive_fullscreen(monitor, monitor, true), "exclusive fullscreen hides the loading screen over the game");
+    check(!exclusive_fullscreen(window, monitor, true), "a window that does not fill the monitor keeps the loading screen");
+    RECT oversize{-8, -8, 2568, 1448};
+    check(exclusive_fullscreen(oversize, monitor, true), "a fullscreen window with hidden borders still counts as filling the monitor");
+}
+
+static void test_splash_rect() {
+    RECT work{0, 0, 1920, 1040};
+    RECT first = first_splash_rect(work);
+    long fw = first.right - first.left, fh = first.bottom - first.top;
+    check(fh > fw && std::abs(double(fw) / fh - 9.0 / 16.0) < 0.01, "the first launch shows a portrait loading screen");
+    check(first.left >= work.left && first.right <= work.right && first.top >= work.top && first.bottom <= work.bottom, "the first launch loading screen fits the screen");
+    check(std::abs((first.left + first.right) / 2 - 960) <= 1 && std::abs((first.top + first.bottom) / 2 - 520) <= 1, "the first launch loading screen is centered");
+    check(fh >= 1040 * 7 / 10, "the first launch loading screen is large enough to notice");
+    RECT second_work{1920, 0, 3840, 1040};
+    RECT moved = first_splash_rect(second_work);
+    check(moved.left >= 1920 && moved.right <= 3840, "the first launch loading screen follows the primary work area");
+    RECT narrow{0, 0, 400, 1000};
+    RECT fit = first_splash_rect(narrow);
+    check(fit.left >= 0 && fit.right <= 400 && fit.bottom - fit.top > fit.right - fit.left, "a narrow screen still fits a portrait loading screen");
+
+    std::vector<RECT> monitors = {{0, 0, 1920, 1080}, {1920, 0, 3000, 1920}};
+    RECT saved{2000, 0, 3000, 1800};
+    check(same(choose_splash_rect(true, saved, monitors, work), saved), "the loading screen opens where the game window was last time");
+    RECT gone{5000, 0, 6080, 1920};
+    check(same(choose_splash_rect(true, gone, monitors, work), first), "a remembered spot on a missing monitor falls back to the centered loading screen");
+    check(same(choose_splash_rect(false, saved, monitors, work), first), "without a remembered spot the loading screen is centered");
+    RECT little{0, 0, 200, 200};
+    check(same(choose_splash_rect(true, little, monitors, work), first), "a remembered spot too small to show is ignored");
+}
+
+static void test_window_rect_file() {
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring file = std::wstring(tmp) + L"spicefast-window-test.txt";
+    DeleteFileW(file.c_str());
+    RECT r{};
+    check(!load_window_rect(file, r), "with no earlier boot there is no remembered spot");
+    RECT game{-1080, 120, 0, 2040};
+    check(save_window_rect(file, game), "the game window spot is remembered");
+    check(load_window_rect(file, r) && same(r, game), "the remembered spot reads back exactly, even left of the primary monitor");
+    write_text(file, "garbage");
+    check(!load_window_rect(file, r), "an unreadable remembered spot is ignored");
+    write_text(file, "0 0 100 100\n");
+    check(!load_window_rect(file, r), "a remembered spot too small to show is ignored");
+    DeleteFileW(file.c_str());
+}
+
+static void test_fit_art() {
+    ArtBox exact = fit_art(1080, 1920, 1080, 1920);
+    check(exact.x == 0 && exact.y == 0 && exact.w == 1080 && exact.h == 1920 && !exact.backdrop, "a 9:16 window shows the art edge to edge");
+    ArtBox half = fit_art(540, 960, 1080, 1920);
+    check(half.x == 0 && half.y == 0 && half.w == 540 && half.h == 960 && !half.backdrop, "a smaller 9:16 window scales the art down evenly");
+    ArtBox close = fit_art(1000, 1920, 1080, 1920);
+    check(!close.backdrop && close.w >= 1000 && close.h >= 1920 && std::abs(double(close.w) / close.h - 1080.0 / 1920.0) < 0.01,
+          "a nearly 9:16 window fills with undistorted art");
+    check(close.x <= 0 && close.x + close.w >= 1000 && std::abs(close.x + close.w / 2 - 500) <= 1, "a nearly 9:16 window crops the art evenly on both sides");
+    ArtBox wide = fit_art(1920, 1080, 1080, 1920);
+    check(wide.backdrop && wide.h == 1080 && wide.y == 0 && std::abs(wide.w - 608) <= 1 && std::abs(wide.x - 656) <= 1,
+          "a landscape window shows the portrait art whole and centered over a backdrop");
+    RECT vis = visible_art(1920, 1080, wide);
+    check(vis.left == wide.x && vis.right == wide.x + wide.w && vis.top == 0 && vis.bottom == 1080, "the visible art in a landscape window is the centered column");
+    RECT vis_close = visible_art(1000, 1920, close);
+    check(vis_close.left == 0 && vis_close.right == 1000 && vis_close.top == 0 && vis_close.bottom == 1920, "cropped art is visible across the whole window");
+    ArtBox tall = fit_art(1080, 2400, 1080, 1920);
+    check(tall.backdrop && tall.w == 1080 && tall.h == 1920 && tall.y == 240, "a very tall window shows the art whole and centered");
+}
+
 int main() {
     test_eventlog();
     test_s3p();
@@ -268,6 +467,14 @@ int main() {
     test_hook_arg();
     test_boot_timing();
     test_bar_pace();
+    test_utility_launch();
+    test_instance_lock_name();
+    test_instance_lock();
+    test_game_windows();
+    test_exclusive_fullscreen();
+    test_splash_rect();
+    test_window_rect_file();
+    test_fit_art();
     if (failures == 0) std::printf("units: all tests passed\n");
     return failures == 0 ? 0 : 1;
 }
