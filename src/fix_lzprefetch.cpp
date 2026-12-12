@@ -24,9 +24,7 @@ static size_t position = 0;
 LzPrefetch *lz_prefetch() { return prefetch; }
 
 static std::wstring cache_path(const wchar_t *name) {
-    wchar_t local[MAX_PATH];
-    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH)) return {};
-    return std::wstring(local) + L"\\spicefast\\cache\\" + name;
+    return cache_dir() + name;
 }
 
 static std::string request_name(void *request) {
@@ -105,7 +103,7 @@ static void queue_all(std::vector<std::wstring> paths) {
 
 static std::wstring data_root() {
     wchar_t path[MAX_PATH];
-    if (GetModuleFileNameW(GetModuleHandleW(L"soundvoltex.dll"), path, MAX_PATH)) {
+    if (GetModuleFileNameW(find_game_dll().module, path, MAX_PATH)) {
         std::wstring p = path;
         for (int up = 0; up < 2; up++) {
             auto cut = p.find_last_of(L"\\/");

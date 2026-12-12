@@ -72,21 +72,26 @@ static bool inflate(const uint8_t *in, size_t in_size, std::vector<uint8_t> &out
     return z.io.out_size == 0;
 }
 
-bool ifs_image(const std::wstring &path, const std::string &image, std::vector<uint8_t> &bgra, int &width, int &height) {
-    std::vector<uint8_t> ifs;
+bool ifs_open(const std::wstring &path, IfsArchive &a) {
+    auto &ifs = a.bytes;
     if (!read_all(path, ifs) || ifs.size() < 36 || be32(ifs.data()) != 0x6CAD8F89) return false;
     uint16_t version = uint16_t(ifs[4] << 8 | ifs[5]);
     size_t header = version > 1 ? 36 : 20;
-    size_t blob = be32(&ifs[16]);
-    KNode manifest;
-    if (blob > ifs.size() || !kbin_parse(ifs.data() + header, blob - header, manifest)) return false;
-    const KNode *tex = manifest.child("tex");
+    a.blob = be32(&ifs[16]);
+    if (a.blob > ifs.size() || !kbin_parse(ifs.data() + header, a.blob - header, a.manifest)) return false;
+    const KNode *tex = a.manifest.child("tex");
     const uint8_t *list_data;
     size_t list_size;
-    KNode list;
-    if (!tex || !file_bytes(ifs, blob, *tex, "texturelist.xml", list_data, list_size) || !kbin_parse(list_data, list_size, list)) return false;
-    bool compressed = list.attrs.count("compress") && list.attrs.at("compress") == "avslz";
-    for (auto &texture : list.children) {
+    if (!tex || !file_bytes(ifs, a.blob, *tex, "texturelist.xml", list_data, list_size) || !kbin_parse(list_data, list_size, a.list)) return false;
+    a.compressed = a.list.attrs.count("compress") && a.list.attrs.at("compress") == "avslz";
+    return true;
+}
+
+bool ifs_get(const IfsArchive &a, const std::string &image, std::vector<uint8_t> &bgra, int &width, int &height) {
+    const auto &ifs = a.bytes;
+    const KNode *tex = a.manifest.child("tex");
+    if (!tex) return false;
+    for (auto &texture : a.list.children) {
         if (texture.name != "texture") continue;
         auto fmt = texture.attrs.find("format");
         auto tname = texture.attrs.find("name");
@@ -106,8 +111,8 @@ bool ifs_image(const std::wstring &path, const std::string &image, std::vector<u
             size_t raw_size;
             std::vector<uint8_t> pixels;
             auto load = [&](const std::string &name) {
-                if (!file_bytes(ifs, blob, *tex, name, raw, raw_size)) return false;
-                if (compressed) return inflate(raw, raw_size, pixels);
+                if (!file_bytes(ifs, a.blob, *tex, name, raw, raw_size)) return false;
+                if (a.compressed) return inflate(raw, raw_size, pixels);
                 pixels.assign(raw, raw + raw_size);
                 return true;
             };
@@ -123,4 +128,9 @@ bool ifs_image(const std::wstring &path, const std::string &image, std::vector<u
         }
     }
     return false;
+}
+
+bool ifs_image(const std::wstring &path, const std::string &image, std::vector<uint8_t> &bgra, int &width, int &height) {
+    IfsArchive a;
+    return ifs_open(path, a) && ifs_get(a, image, bgra, width, height);
 }

@@ -351,13 +351,7 @@ static bool apply(const Module &game) {
     fs_open = reinterpret_cast<OpenFn>(avs ? GetProcAddress(avs, "XCgsqzn000004e") : nullptr);
     fs_read = reinterpret_cast<ReadFn>(avs ? GetProcAddress(avs, "XCgsqzn0000051") : nullptr);
     fs_close = reinterpret_cast<CloseFn>(avs ? GetProcAddress(avs, "XCgsqzn0000055") : nullptr);
-    wchar_t *local = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) {
-        std::wstring dir = std::wstring(local) + L"\\spicefast\\cache\\";
-        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-        list_path = dir + L"banks.txt";
-        CoTaskMemFree(local);
-    }
+    list_path = cache_dir() + L"banks.txt";
     bool ok = hook("sound decode", decode, reinterpret_cast<void *>(decode_hook), reinterpret_cast<void **>(&decode_orig)) &&
               hook("sound bank", bank, reinterpret_cast<void *>(bank_hook), reinterpret_cast<void **>(&bank_orig));
     if (ok && loader && fs_open && fs_read && fs_close && !list_path.empty())

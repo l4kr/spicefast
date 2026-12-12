@@ -37,9 +37,7 @@ static std::atomic<bool> learning{true};
 double fb_uptime();
 
 static std::wstring cache_file(const wchar_t *name) {
-    wchar_t local[MAX_PATH];
-    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH)) return {};
-    return std::wstring(local) + L"\\spicefast\\cache\\" + name;
+    return cache_dir() + name;
 }
 
 static int __cdecl font_worker(void *) {

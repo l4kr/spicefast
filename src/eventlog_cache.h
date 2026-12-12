@@ -23,3 +23,5 @@ private:
     bool from_snapshot = false;
     EventLogSnapshotFn snapshot = nullptr;
 };
+
+bool spice_handles_event_log(const void *read_target);

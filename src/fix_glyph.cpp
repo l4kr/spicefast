@@ -9,18 +9,20 @@
 #include <vector>
 
 #include "fixes.h"
+#include "font_memo.h"
 #include "spicesdk.h"
 
 using GlyphFn = DWORD(WINAPI *)(HDC, UINT, UINT, LPGLYPHMETRICS, DWORD, LPVOID, const MAT2 *);
 using AddFontFn = HANDLE(WINAPI *)(PVOID, DWORD, PVOID, DWORD *);
 
-static GlyphFn glyph_real;
+static GlyphFn glyph_real, glyph_real_w;
 static std::atomic<long long> native_calls{0}, native_ticks{0};
+constexpr UINT kWide = 0x80000000u;
 
-static DWORD WINAPI glyph_orig(HDC dc, UINT ch, UINT format, LPGLYPHMETRICS gm, DWORD size, LPVOID buffer, const MAT2 *mat) {
+static DWORD glyph_orig(HDC dc, UINT ch, UINT format, LPGLYPHMETRICS gm, DWORD size, LPVOID buffer, const MAT2 *mat) {
     LARGE_INTEGER a, b;
     QueryPerformanceCounter(&a);
-    DWORD r = glyph_real(dc, ch, format, gm, size, buffer, mat);
+    DWORD r = (format & kWide) ? glyph_real_w(dc, ch, format & ~kWide, gm, size, buffer, mat) : glyph_real(dc, ch, format, gm, size, buffer, mat);
     QueryPerformanceCounter(&b);
     native_calls++;
     native_ticks += b.QuadPart - a.QuadPart;
@@ -43,6 +45,8 @@ struct Key {
     int map_mode;
     int graphics_mode;
     uint32_t with_buffer;
+    uint32_t font_size;
+    uint32_t font_check;
 };
 #pragma pack(pop)
 
@@ -54,6 +58,7 @@ struct Entry {
     std::vector<uint8_t> data;
 };
 
+static FontMemo font_ids;
 static std::unordered_multimap<uint64_t, Entry> entries;
 static std::vector<const Entry *> unsaved;
 
@@ -76,7 +81,7 @@ static void load_cache() {
     auto get_version = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
     if (get_version) get_version(&os);
     UINT acp = GetACP();
-    const char version[] = "glyph cache v2";
+    const char version[] = "glyph cache v3";
     epoch = mix(epoch, version, sizeof(version));
     epoch = mix(epoch, &os.dwBuildNumber, sizeof(os.dwBuildNumber));
     epoch = mix(epoch, &acp, sizeof(acp));
@@ -149,6 +154,7 @@ void glyph_report() {
            misses.load(), verified.load(), differed.load(), skip_gm.load(), skip_font.load(), skip_mat.load(), skip_mode.load(), too_small.load());
 }
 
+
 static bool make_key(HDC dc, UINT ch, UINT format, const MAT2 *mat, bool with_buffer, Key &key) {
     std::memset(&key, 0, sizeof(key));
     HGDIOBJ font = GetCurrentObject(dc, OBJ_FONT);
@@ -166,11 +172,22 @@ static bool make_key(HDC dc, UINT ch, UINT format, const MAT2 *mat, bool with_bu
     key.map_mode = GetMapMode(dc);
     key.graphics_mode = GetGraphicsMode(dc);
     key.with_buffer = with_buffer;
+    FontIdentity id{};
+    bool known = font_ids.get(font, key.font, id, [dc](FontIdentity &probe) {
+        probe.size = GetFontData(dc, 0, 0, nullptr, 0);
+        return probe.size != GDI_ERROR && GetFontData(dc, 0x64616568, 8, &probe.check, 4) == 4;
+    });
+    if (!known) {
+        skip_font++;
+        return false;
+    }
+    key.font_size = id.size;
+    key.font_check = id.check;
     if (key.graphics_mode != GM_COMPATIBLE) skip_mode++;
     return key.graphics_mode == GM_COMPATIBLE;
 }
 
-static DWORD WINAPI glyph_hook(HDC dc, UINT ch, UINT format, LPGLYPHMETRICS gm, DWORD size, LPVOID buffer, const MAT2 *mat) {
+static DWORD glyph_cached(HDC dc, UINT ch, UINT format, LPGLYPHMETRICS gm, DWORD size, LPVOID buffer, const MAT2 *mat) {
     bool with_buffer = size != 0 && buffer != nullptr;
     Key key;
     if (!gm) skip_gm++;
@@ -215,7 +232,10 @@ static DWORD WINAPI glyph_hook(HDC dc, UINT ch, UINT format, LPGLYPHMETRICS gm, 
                         hit->result == r && hit->data.size() == stored &&
                         (!stored || std::memcmp(hit->data.data(), buffer, stored) == 0);
             (same ? verified : differed)++;
-            if (!same) fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "glyph cache verify: U+%04X differs (%ld so far)", ch, differed.load());
+            if (!same)
+                fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "glyph cache verify: U+%04X differs (%ld so far) face '%s' h%ld w%ld fmt %x result %lu/%lu size %zu/%zu metrics %d", ch, differed.load(),
+                       key.font.lfFaceName, key.font.lfHeight, key.font.lfWeight, key.format, hit->result, r, hit->data.size(), stored,
+                       touched ? std::memcmp(&hit->metrics, &probe, sizeof(GLYPHMETRICS)) != 0 : -1);
         }
         return r;
     }
@@ -233,6 +253,14 @@ static DWORD WINAPI glyph_hook(HDC dc, UINT ch, UINT format, LPGLYPHMETRICS gm, 
     return r;
 }
 
+static DWORD WINAPI glyph_hook(HDC dc, UINT ch, UINT format, LPGLYPHMETRICS gm, DWORD size, LPVOID buffer, const MAT2 *mat) {
+    return glyph_cached(dc, ch, format, gm, size, buffer, mat);
+}
+
+static DWORD WINAPI glyph_hook_w(HDC dc, UINT ch, UINT format, LPGLYPHMETRICS gm, DWORD size, LPVOID buffer, const MAT2 *mat) {
+    return glyph_cached(dc, ch, format | kWide, gm, size, buffer, mat);
+}
+
 static HANDLE WINAPI addfont_hook(PVOID data, DWORD size, PVOID reserved, DWORD *count) {
     {
         std::lock_guard<std::mutex> g(lock);
@@ -241,20 +269,21 @@ static HANDLE WINAPI addfont_hook(PVOID data, DWORD size, PVOID reserved, DWORD 
             epoch = mix(epoch, data, size);
         }
     }
-    return addfont_orig(data, size, reserved, count);
+    HANDLE r = addfont_orig(data, size, reserved, count);
+    font_ids.clear();
+    return r;
 }
 
 static bool apply(const Module &game) {
     void **glyph = find_iat_slot(game, "GDI32.dll", "GetGlyphOutlineA");
+    void **glyph_w = find_iat_slot(game, "GDI32.dll", "GetGlyphOutlineW");
     void **addfont = find_iat_slot(game, "GDI32.dll", "AddFontMemResourceEx");
-    wchar_t *local = nullptr;
-    if (!glyph || !addfont || FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) return hook("glyph cache", nullptr, nullptr, nullptr);
-    dir = std::wstring(local) + L"\\spicefast\\cache\\";
-    CoTaskMemFree(local);
-    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    if (!glyph || !addfont) return hook("glyph cache", nullptr, nullptr, nullptr);
+    dir = cache_dir();
     verify = GetFileAttributesW((dir + L"verify-glyph").c_str()) != INVALID_FILE_ATTRIBUTES;
     return patch_iat(addfont, reinterpret_cast<void *>(addfont_hook), reinterpret_cast<void **>(&addfont_orig)) &&
-           patch_iat(glyph, reinterpret_cast<void *>(glyph_hook), reinterpret_cast<void **>(&glyph_real));
+           patch_iat(glyph, reinterpret_cast<void *>(glyph_hook), reinterpret_cast<void **>(&glyph_real)) &&
+           (!glyph_w || patch_iat(glyph_w, reinterpret_cast<void *>(glyph_hook_w), reinterpret_cast<void **>(&glyph_real_w)));
 }
 
 Fix fix_glyph() { return {"cache rendered glyph outlines between boots", apply}; }

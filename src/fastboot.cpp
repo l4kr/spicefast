@@ -5,6 +5,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <share.h>
 #include <mutex>
 #include <string>
 #include <algorithm>
@@ -15,12 +16,19 @@
 #include "spicesdk.h"
 #include "scan.h"
 #include "fixes.h"
+#include "instance_lock.h"
 #include "launch_args.h"
+#include "game_id.h"
+#include "splash_d3d.h"
+#include "splash_paint.h"
 
 static SPICE_SDK_V0 sdk{};
 static bool sdk_ready = false;
 static std::mutex log_mutex;
 static std::vector<std::pair<int, std::string>> pending_logs;
+static FILE *log_file = nullptr;
+static bool log_file_tried = false;
+static InstanceLock instance;
 
 double fb_uptime() {
     FILETIME created, exited, kernel, user, now;
@@ -44,6 +52,19 @@ void fb_log(int level, const char *fmt, ...) {
         if (pending_logs.size() < 256) pending_logs.emplace_back(level, buf);
         std::string line = std::string("[spicefast] ") + buf + "\n";
         OutputDebugStringA(line.c_str());
+        if (!log_file_tried) {
+            log_file_tried = true;
+            wchar_t local[MAX_PATH];
+            if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH)) {
+                std::wstring dir = std::wstring(local) + L"\\spicefast";
+                CreateDirectoryW(dir.c_str(), nullptr);
+                log_file = _wfsopen((dir + L"\\log.txt").c_str(), L"w", _SH_DENYWR);
+            }
+        }
+        if (log_file) {
+            std::fputs(line.c_str() + 12, log_file);
+            std::fflush(log_file);
+        }
     }
 }
 
@@ -203,13 +224,16 @@ void install() {
         fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "MinHook init failed, nothing applied");
         return;
     }
-    Module game = load_module(L"soundvoltex.dll");
-    if (!game.handle) {
-        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "soundvoltex.dll not loaded, inactive");
+    GameDll found = find_game_dll();
+    if (!found.module) {
+        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "no game spicefast knows is loaded, only spice's own startup is sped up");
         return;
     }
+    set_current_game(found.kind);
+    Module game = load_module(found.dll);
+    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "game %ls (%ls)", found.dll, found.model);
     int applied = 0, total = 0;
-    for (auto fix : all_fixes()) {
+    for (auto fix : fixes_for(found.kind)) {
         total++;
         if (fix.apply(game)) {
             applied++;
@@ -235,6 +259,16 @@ SPICE_SDK_ENTRY_POINT spice_sdk_entry_point(spice_sdk_init_func *init) {
     sdk_ready = sdk.log != nullptr;
     if (sdk.log) for (auto &l : pending_logs) sdk.log(static_cast<SPICE_SDK_LOG_LEVEL>(l.first), "spicefast", l.second.c_str());
     pending_logs.clear();
+    SPICE_SDK_AVS_INFO avs{};
+    if (sdk.log && sdk.get_avs_info && sdk.get_avs_info(&avs) == SPICE_SDK_STATUS_SUCCESS) {
+        wchar_t model[8]{};
+        MultiByteToWideChar(CP_ACP, 0, avs.model, -1, model, 8);
+        const wchar_t *expected = game_model(current_game());
+        char line[160];
+        snprintf(line, sizeof(line), "[%.3fs] spice reports %s:%c:%c:%c:%s%s", fb_uptime(), avs.model, avs.dest, avs.spec, avs.rev, avs.ext,
+                 *expected && _wcsicmp(model, expected) != 0 ? ", which is not the game spicefast detected" : "");
+        sdk.log(SPICE_SDK_LOG_LEVEL_INFO, "spicefast", line);
+    }
     return 1;
 }
 
@@ -245,9 +279,31 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
         CreateMutexW(nullptr, FALSE, name);
         if (GetLastError() == ERROR_ALREADY_EXISTS) return TRUE;
         if (is_utility_cmdline(GetCommandLineW())) return TRUE;
-        splash_start();
-        if (GetModuleHandleW(L"soundvoltex.dll")) install();
-        else install_spice_side();
+        wchar_t exe[MAX_PATH];
+        DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        DWORD other = 0;
+        if (n && n < MAX_PATH && yield_to_running(instance, instance_lock_name(exe), GetCurrentProcessId(), other)) {
+            focus_process_window(other);
+            TerminateProcess(GetCurrentProcess(), 0);
+        }
+        DWORD attached[2];
+        HWND console = GetConsoleWindow();
+        if (console && GetConsoleProcessList(attached, 2) == 1) ShowWindow(console, SW_HIDE);
+        std::wstring folder(exe, n && n < MAX_PATH ? n : 0);
+        folder = folder.substr(0, folder.find_last_of(L"\\/") == std::wstring::npos ? 0 : folder.find_last_of(L"\\/"));
+        GameDll loaded = find_game_dll();
+        set_current_game(loaded.module ? loaded.kind : game_in_folder(folder));
+        if (current_game() != GameKind::Unknown) {
+            splash_set_theme(current_game() == GameKind::Iidx ? iidx_theme() : vortex_theme());
+            splash_start();
+            splash_d3d_arm();
+        }
+        if (loaded.module) {
+            fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "loaded after the game; put spicefast.dll under Inject Early DLL Hooks (-z) for the full speedup");
+            install();
+        } else {
+            install_spice_side();
+        }
     }
     return TRUE;
 }

@@ -61,9 +61,7 @@ constexpr void *table_of(std::integer_sequence<int, I...>, int i) {
 }
 
 std::wstring cache_file(const wchar_t *name) {
-    wchar_t local[MAX_PATH];
-    GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
-    return std::wstring(local) + L"\\spicefast\\cache\\" + name;
+    return cache_dir() + name;
 }
 
 DWORD WINAPI dump(void *) {

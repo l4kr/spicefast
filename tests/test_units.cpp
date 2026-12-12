@@ -2,17 +2,29 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <set>
+#include <thread>
 #include <string>
 #include <vector>
 
+#include "../src/boot_files.h"
 #include "../src/boot_timing.h"
 #include "../src/cache_prune.h"
+#include "../src/chart_cache.h"
 #include "../src/eventlog_cache.h"
+#include "../src/font_memo.h"
+#include "../src/font_prep.h"
+#include "../src/game_id.h"
 #include "../src/instance_lock.h"
 #include "../src/launch_args.h"
+#include "../src/outline_pass.h"
+#include "../src/refresh_judge.h"
 #include "../src/s3p.h"
 #include "../src/splash_layout.h"
+#include "../src/splash_paint.h"
+#include "../src/art_place.h"
+#include "../src/upload_queue.h"
 
 static int failures = 0;
 
@@ -126,6 +138,13 @@ static void test_eventlog() {
                     big.data(), 1000, &got, &need) && fake.calls == 1, "seek reads go straight to the real log");
 }
 
+static void test_spice_event_log() {
+    check(spice_handles_event_log(reinterpret_cast<const void *>(&test_spice_event_log)), "an event log import that points into spice means spice already skips the scan");
+    const void *real = reinterpret_cast<const void *>(GetProcAddress(LoadLibraryW(L"advapi32.dll"), "ReadEventLogA"));
+    check(real && !spice_handles_event_log(real), "an event log import that points into Windows gets the early read");
+    check(!spice_handles_event_log(nullptr), "an unknown import target gets the early read");
+}
+
 static std::vector<uint8_t> make_bank(const std::vector<std::vector<uint8_t>> &sounds) {
     std::vector<uint8_t> b(8 + sounds.size() * 8 + 4, 0);
     std::memcpy(b.data(), "S3P0", 4);
@@ -181,23 +200,6 @@ static void test_prune() {
     RemoveDirectoryW(dir.c_str());
 }
 
-static void test_hook_arg() {
-    check(hook_arg(L"C:\\Games\\vortex\\spicefast.dll", L"C:\\Games\\vortex") == L"spicefast.dll", "next to spice the hook is named without a path");
-    check(hook_arg(L"C:\\Games\\Vortex\\spicefast.dll", L"c:\\games\\vortex") == L"spicefast.dll", "folder case does not matter");
-    check(hook_arg(L"C:\\Games\\My Game\\spicefast.dll", L"C:\\Games\\My Game") == L"spicefast.dll", "spaces in the game folder do not matter next to spice");
-    check(hook_arg(L"C:\\tools\\fb\\spicefast.dll", L"C:\\Games\\vortex") == L"C:\\tools\\fb\\spicefast.dll", "elsewhere the full path is used");
-    wchar_t tmp[MAX_PATH];
-    GetTempPathW(MAX_PATH, tmp);
-    std::wstring dir = std::wstring(tmp) + L"fast boot test";
-    CreateDirectoryW(dir.c_str(), nullptr);
-    std::wstring dll = dir + L"\\spicefast.dll";
-    touch(dll);
-    std::wstring got = hook_arg(dll, L"C:\\Games\\vortex");
-    check(got.empty() || got.find(L' ') == std::wstring::npos, "a path with spaces is never handed to spice");
-    DeleteFileW(dll.c_str());
-    RemoveDirectoryW(dir.c_str());
-}
-
 static void write_text(const std::wstring &path, const char *text) {
     FILE *f = nullptr;
     if (_wfopen_s(&f, path.c_str(), L"w") == 0 && f) {
@@ -210,28 +212,57 @@ static void test_boot_timing() {
     wchar_t tmp[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
     std::wstring file = std::wstring(tmp) + L"spicefast-timing-test.txt";
+    std::wstring timeline = std::wstring(tmp) + L"spicefast-timeline-test.txt";
     DeleteFileW(file.c_str());
-    BootTiming fresh = read_boot_timing(file);
+    DeleteFileW(timeline.c_str());
+    BootTiming fresh = read_boot_timing(timeline, file);
     check(fresh.first, "with no earlier boot the loading screen says it is caching");
-    check(fresh.expected == 20.0, "with no earlier boot the bar assumes 20 s");
+    check(fresh.expected() == 20.0, "with no earlier boot the bar assumes 20 s");
     write_text(file, "6.35\n");
-    BootTiming warm = read_boot_timing(file);
+    BootTiming warm = read_boot_timing(timeline, file);
     check(!warm.first, "after a finished boot the caching note is gone");
-    check(warm.expected > 6.34 && warm.expected < 6.36, "the bar paces itself on the last boot");
+    check(warm.expected() > 6.34 && warm.expected() < 6.36, "the bar paces itself on the last boot");
     write_text(file, "garbage");
-    BootTiming odd = read_boot_timing(file);
-    check(!odd.first && odd.expected == 20.0, "an unreadable timing keeps the default pace without the note");
+    BootTiming odd = read_boot_timing(timeline, file);
+    check(!odd.first && odd.expected() == 20.0, "an unreadable timing keeps the default pace without the note");
     write_text(file, "900\n");
-    check(read_boot_timing(file).expected == 20.0, "an implausible timing is ignored");
+    check(read_boot_timing(timeline, file).expected() == 20.0, "an implausible timing is ignored");
+
+    BootTiming both;
+    both.warm = boot_plan(6.7, 12.0, 15.9);
+    both.cold = boot_plan(6.9, 20.9, 24.7);
+    save_boot_timing(timeline, both);
+    BootTiming back = read_boot_timing(timeline, file);
+    check(!back.first && back.warm == both.warm && back.cold == both.cold, "the boot timeline is read back as saved");
+    check(std::abs(back.expected() - 15.9) < 1e-6, "the timeline replaces the old single boot time");
+    write_text(timeline, "warm screen 6.7\nwarm end 15.9\ncold end 2000\nnonsense\n");
+    BootTiming partial = read_boot_timing(timeline, file);
+    check(partial.warm.at[int(BootStep::screen)] > 6.6 && partial.warm.at[int(BootStep::check)] < 0 && !partial.cold.known(), "a damaged timeline keeps what is plausible");
     DeleteFileW(file.c_str());
+    DeleteFileW(timeline.c_str());
+}
+
+static bool steady(BarPace &pace, double end, double screen, double check_at, double slope, double from, double tolerance) {
+    bool ok = true;
+    double last = 0;
+    for (double t = 0; t <= end; t += 0.05) {
+        if (screen >= 0 && t >= screen && t - 0.05 < screen) pace.reached(BootStep::screen, screen);
+        if (check_at >= 0 && t >= check_at && t - 0.05 < check_at) pace.reached(BootStep::check, check_at);
+        double p = pace.at(t);
+        if (p + 1e-9 < last) ok = false;
+        if (t >= from && std::abs(p - slope * t) > tolerance) ok = false;
+        last = p;
+    }
+    return ok;
 }
 
 static void test_bar_pace() {
     BarPace warm(5.0);
     check(warm.at(0) == 0.0, "the bar starts empty");
     check(warm.at(5.0) > 0.949 && warm.at(5.0) < 0.951, "the bar reaches 95% at the expected time");
-    check(warm.at(30.0) <= 0.95, "the bar never passes 95% before the game is ready");
+    check(warm.at(30.0) <= 0.99, "the bar never passes 99% before the game is ready");
     check(warm.give_up() == 15.0, "a warm boot gives up on the loading screen after 15 s");
+    check(warm.at(6.0) > warm.at(5.0) && warm.at(8.0) > warm.at(6.0) + 0.005, "the bar never stands still when the boot runs long");
 
     BarPace pace(5.0);
     double before = pace.at(2.0);
@@ -258,34 +289,77 @@ static void test_bar_pace() {
     first.caching(3.0);
     check(std::abs(first.at(3.0) - p3) < 1e-9 && std::abs(first.at(12.0) - BarPace(20.0).at(12.0)) < 1e-9, "a first launch is already paced for caching");
 
-    check(keep_boot_time(true, true), "the first launch records its time");
-    check(keep_boot_time(false, false), "a normal boot records its time");
-    check(!keep_boot_time(false, true), "a boot that cached keeps the earlier time so the next boot is paced right");
+    BootTiming timing;
+    timing.first = false;
+    timing.warm = boot_plan(6.7, 12.0, 15.9);
+    timing.cold = boot_plan(6.9, 20.9, 24.7);
+    BarPace same(timing);
+    check(steady(same, 15.9, 6.7, 12.0, 0.95 / 15.9, 0.0, 0.002), "a boot that runs like the last one fills the bar steadily");
+
+    BarPace late(timing);
+    double at_screen = late.at(9.0);
+    late.reached(BootStep::screen, 9.0);
+    check(std::abs(late.at(9.0) - at_screen) < 1e-9, "a late checkpoint does not make the bar jump");
+    check(late.at(17.5) < 0.95 && std::abs(late.at(18.2) - 0.95) < 1e-6, "a slower boot slows the bar at the next checkpoint instead of stalling");
+    BarPace early(timing);
+    early.reached(BootStep::screen, 5.0);
+    check(std::abs(early.at(14.2) - 0.95) < 1e-6, "a faster boot speeds the bar up at the next checkpoint");
+
+    BarPace cold(timing);
+    double c = cold.at(3.0);
+    cold.caching(3.0);
+    check(std::abs(cold.at(3.0) - c) < 1e-9, "switching to the caching pace does not jump");
+    cold.reached(BootStep::screen, 6.9);
+    double halfway = cold.at(14.0);
+    cold.reached(BootStep::check, 20.9);
+    check(std::abs(cold.at(24.7) - 0.95) < 1e-6 && halfway > 0.45 && halfway < 0.6, "a caching boot paces itself on the last caching boot");
+    cold.reached(BootStep::end, 24.7);
+    BootTiming after = cold.record();
+    check(after.warm == timing.warm, "a cold boot doesn't change the warm estimate");
+    check(std::abs(after.cold.at[int(BootStep::check)] - 20.9) < 1e-6 && std::abs(after.cold.at[int(BootStep::end)] - 24.7) < 1e-6, "a cold boot updates the caching estimate");
+
+    BarPace normal(timing);
+    normal.reached(BootStep::screen, 6.0);
+    normal.reached(BootStep::check, 11.0);
+    normal.hold(11.0, 0.0);
+    normal.hold(60.0, 1.0);
+    normal.release(60.0);
+    normal.reached(BootStep::end, 60.5);
+    BootTiming saved = normal.record();
+    check(saved.cold == timing.cold, "a warm boot keeps the caching estimate");
+    check(std::abs(saved.warm.at[int(BootStep::end)] - 11.5) < 1e-6 && std::abs(saved.warm.at[int(BootStep::screen)] - 6.0) < 1e-6, "time spent measuring the monitor is left out of the saved timeline");
+
+    BootTiming none;
+    BarPace unfinished(timing);
+    unfinished.reached(BootStep::screen, 6.0);
+    check(unfinished.record().warm == timing.warm, "a boot that never finished saves nothing");
+    BarPace fresh(none);
+    double f3 = fresh.at(3.0);
+    fresh.caching(3.0);
+    check(std::abs(fresh.at(3.0) - f3) < 1e-9 && std::abs(fresh.at(20.0) - 0.95) < 1e-6, "a first launch is paced for caching from the start");
+    fresh.reached(BootStep::end, 22.0);
+    check(fresh.record().cold.known() && !fresh.record().warm.known(), "a first launch records a caching boot");
+
+    BootTiming usual;
+    usual.warm = boot_plan(6.7, 12.0, 15.9);
+    usual.cold = boot_plan(6.9, 20.9, 24.7);
+    BarPace known_game(none, usual);
+    check(steady(known_game, 24.7, 6.9, 20.9, 0.95 / 24.7, 0.0, 0.002), "a first launch of a known game is paced like its usual first launch");
+    known_game.reached(BootStep::end, 24.7);
+    check(!known_game.record().warm.known(), "the usual timings are not saved as if this PC had measured them");
+    BootTiming cold_only;
+    cold_only.first = false;
+    cold_only.cold = boot_plan(7.0, 25.0, 29.0);
+    BarPace after_first(cold_only, usual);
+    check(steady(after_first, 15.9, 6.7, 12.0, 0.95 / 15.9, 0.0, 0.002), "the boot after a first launch is paced like a usual warm boot");
 }
 
-static void test_utility_launch() {
-    const wchar_t *normal[] = {L"spicefast.exe", L"-w", L"-ea"};
-    check(!is_utility_launch(3, normal, 1), "normal game flags are not utility launches");
-    const wchar_t *avs_cfg[] = {L"spicefast.exe", L"-v", L"prop/avs-config.xml"};
-    check(!is_utility_launch(3, avs_cfg, 1), "-v AVS config path is a normal game launch");
-    const wchar_t *heap[] = {L"spicefast.exe", L"-h", L"1073741824"};
-    check(!is_utility_launch(3, heap, 1), "-h heap size is a normal game launch");
-    const wchar_t *ignored_flags[] = {L"spicefast.exe", L"-help", L"--help", L"-version", L"--version", L"-?"};
-    check(!is_utility_launch(6, ignored_flags, 1), "unsupported help and version flags stay on the normal launch path");
-    const wchar_t *bare[] = {L"spicefast.exe", L"cfg"};
-    check(!is_utility_launch(2, bare, 1), "bare cfg without a leading dash is not a utility launch");
-    const wchar_t *cfg[] = {L"spicefast.exe", L"-cfg"};
-    check(is_utility_launch(2, cfg, 1), "-cfg is a utility launch");
-    const wchar_t *cfg_double[] = {L"spicefast.exe", L"--cfg"};
-    check(is_utility_launch(2, cfg_double, 1), "--cfg is a utility launch");
-    const wchar_t *cfg_upper[] = {L"spicefast.exe", L"spice64.exe", L"--CFG"};
-    check(is_utility_launch(3, cfg_upper, 2), "--CFG is matched case-insensitively");
-    const wchar_t *ignored[] = {L"-cfg", L"-w"};
-    check(!is_utility_launch(2, ignored, 1), "arguments before first are ignored");
-    check(!is_utility_cmdline(L"\"C:\\Games\\My Game\\spice64.exe\" -w -v prop/avs-config.xml -h 536870912 -k spicefast.dll"),
+static void test_utility_cmdline() {
+    check(!is_utility_cmdline(L"\"C:\\Games\\My Game\\spice64.exe\" -w -v prop/avs-config.xml -h 536870912 -z spicefast.dll"),
           "normal command line with -v and -h is not a utility launch");
-    check(is_utility_cmdline(L"\"C:\\Games\\My Game\\spice64.exe\" -cfg -k spicefast.dll"), "command line with -cfg is detected as utility");
-    check(is_utility_cmdline(L"\"C:\\Games\\My Game\\spice64.exe\" --cfg -k spicefast.dll"), "command line with --cfg is detected as utility");
+    check(is_utility_cmdline(L"\"C:\\Games\\My Game\\spice64.exe\" -cfg -z spicefast.dll"), "command line with -cfg is detected as utility");
+    check(is_utility_cmdline(L"\"C:\\Games\\My Game\\spice64.exe\" --CFG"), "--CFG is matched case-insensitively");
+    check(!is_utility_cmdline(L"spice64.exe cfg"), "bare cfg without a leading dash is not a utility launch");
     check(!is_utility_cmdline(L"\"C:\\Games\\-cfg\\spice64.exe\" -w"), "executable path containing -cfg is ignored");
 }
 
@@ -303,50 +377,37 @@ static void test_instance_lock_name() {
 static void test_instance_lock() {
     wchar_t name[96];
     swprintf(name, 96, L"Local\\spicefast-test-%lu-%llu", GetCurrentProcessId(), static_cast<unsigned long long>(GetTickCount64()));
-
-    InstanceLock first;
-    check(first.acquire(name) && !first.already_running(), "first launch owns the lock");
-    first.publish_pid(42424);
-
-    {
-        InstanceLock second;
-        check(second.acquire(name) && second.already_running(), "second launch sees the game is already starting or running");
-        check(second.existing_pid(100) == 42424, "second launch reads the running game PID");
-    }
-
     wchar_t cmd[] = L"cmd.exe /c exit 0";
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
     bool spawned = CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi) != 0;
     check(spawned, "test helper process spawned");
-    if (spawned) {
-        first.publish_pid(pi.dwProcessId);
-        check(first.share_with(pi.hProcess), "lock handle duplicates into the child process");
-        first.release();
+    if (!spawned) return;
+    DWORD other = 0;
+    InstanceLock running;
+    check(!yield_to_running(running, name, pi.dwProcessId, other), "the first launch keeps going");
 
-        {
-            InstanceLock while_alive;
-            check(while_alive.acquire(name) && while_alive.already_running(), "lock stays held after launcher exits while child lives");
-            check(while_alive.existing_pid(100) == pi.dwProcessId, "waiting launch still sees the child PID");
-        }
-
-        TerminateProcess(pi.hProcess, 0);
-        WaitForSingleObject(pi.hProcess, 5000);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-
-        InstanceLock after_exit;
-        check(after_exit.acquire(name) && !after_exit.already_running(), "lock clears automatically when the child exits or is killed");
+    {
+        InstanceLock second;
+        check(yield_to_running(second, name, GetCurrentProcessId(), other) && other == pi.dwProcessId,
+              "a second launch of the same game steps aside for the one already running");
+    }
+    {
+        InstanceLock again;
+        check(!yield_to_running(again, name, pi.dwProcessId, other), "the running game never steps aside for itself");
     }
 
-    wchar_t fail_name[96];
-    swprintf(fail_name, 96, L"Local\\spicefast-fail-%lu-%llu", GetCurrentProcessId(), static_cast<unsigned long long>(GetTickCount64()));
-    InstanceLock broken;
-    check(broken.acquire(fail_name) && !broken.already_running(), "failed launch initially holds the lock");
-    broken.mark_failed();
-    InstanceLock observer;
-    check(observer.acquire(fail_name) && observer.already_running(), "concurrent launch sees the mapping");
-    check(observer.existing_pid(2000) == 0, "a marked-failed launch returns 0 without waiting");
+    TerminateProcess(pi.hProcess, 0);
+    WaitForSingleObject(pi.hProcess, 5000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    {
+        InstanceLock after;
+        check(!yield_to_running(after, name, GetCurrentProcessId(), other), "a launch after the game was killed starts normally");
+    }
+    running.release();
+    InstanceLock fresh;
+    check(fresh.acquire(name) && !fresh.already_running(), "the lock clears when the game exits");
 }
 
 static bool same(const RECT &a, const RECT &b) { return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom; }
@@ -423,6 +484,19 @@ static void test_splash_rect() {
     check(same(choose_splash_rect(true, little, monitors, work), first), "a remembered spot too small to show is ignored");
 }
 
+static void test_splash_above_game() {
+    HWND splash = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP, 0, 0, 16, 16, nullptr, nullptr, nullptr, nullptr);
+    HWND game = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP, 0, 0, 16, 16, nullptr, nullptr, nullptr, nullptr);
+    check(splash && game && window_above(splash, game), "the loading screen starts above the game window");
+    SetWindowPos(game, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    check(!window_above(splash, game), "a game window raised to always on top is seen covering the loading screen");
+    SetWindowPos(splash, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    check(window_above(splash, game), "raising the loading screen again puts it back over the game window");
+    check(window_above(splash, nullptr), "with no game window nothing covers the loading screen");
+    DestroyWindow(game);
+    DestroyWindow(splash);
+}
+
 static void test_window_rect_file() {
     wchar_t tmp[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
@@ -460,21 +534,854 @@ static void test_fit_art() {
     check(tall.backdrop && tall.w == 1080 && tall.h == 1920 && tall.y == 240, "a very tall window shows the art whole and centered");
 }
 
+static void test_bar_hold() {
+    BarPace pace(15.0);
+    double start = pace.at(10.0);
+    pace.hold(10.0, 0.0);
+    check(std::abs(pace.at(10.0) - start) < 1e-9, "the bar does not jump when the game starts measuring the monitor");
+    pace.hold(50.0, 0.5);
+    check(std::abs(pace.at(50.0) - (start + (0.95 - start) * 0.5)) < 1e-6, "while the game measures, the bar shows how far the measurement is");
+    pace.hold(55.0, 0.25);
+    check(pace.at(55.0) + 1e-9 >= pace.at(50.0), "the bar never moves backwards during the measurement");
+    pace.hold(90.0, 1.0);
+    check(pace.give_up() > 90.0 + 15.0, "the loading screen stays up through a long monitor measurement");
+    pace.release(90.0);
+    double held = pace.at(90.0);
+    check(held > 0.949, "the bar keeps its place when the measurement ends");
+    check(std::abs(pace.held_seconds() - 80.0) < 1e-9, "the time spent measuring is known");
+    check(pace.at(200.0) <= 0.99, "the bar still never passes 99% before the game is ready");
+
+    BarPace mid(15.0);
+    double p = mid.at(6.0);
+    mid.hold(6.0, 0.0);
+    mid.hold(40.0, 0.0);
+    mid.release(40.0);
+    check(std::abs(mid.at(40.0) - p) < 1e-9, "a measurement that reported no progress leaves the bar where it was");
+    check(mid.at(42.0) > p && std::abs(mid.at(49.0) - 0.95) < 1e-6, "after the measurement the bar finishes in the time the boot still needed");
+    check(std::abs(mid.held_seconds() - 34.0) < 1e-9, "the measured time is left out of the next boot's pace");
+    check(mid.give_up() >= 15.0 + 34.0, "the give-up timer still counts the time spent measuring");
+
+    BarPace overdue(15.9);
+    double before = overdue.at(16.2);
+    overdue.hold(16.2, 0.0);
+    bool ahead = true;
+    double last = before;
+    for (double f = 0.0; f <= 1.0; f += 0.1) {
+        overdue.hold(16.2 + f * 40, f);
+        double p = overdue.at(16.2 + f * 40);
+        ahead = ahead && p + 1e-12 >= last;
+        last = p;
+    }
+    check(before > 0.95 && ahead && last > before, "a measurement that starts after the expected end still moves the bar forward");
+    overdue.release(56.2);
+    double released = overdue.at(56.2);
+    check(released + 1e-12 >= last && overdue.at(58.0) > released && overdue.at(1000.0) <= 0.99, "after a late measurement the bar keeps creeping instead of dropping back");
+}
+
+static void test_status_line() {
+    splash_set_theme(iidx_theme());
+    SplashLayout l = splash_layout(1920, 1080);
+    RECT bar = splash_bar_area(1920, 1080), area = splash_status_area(1920, 1080);
+    check(area.left <= bar.left && area.right >= bar.right && area.bottom >= bar.bottom, "the status area includes the bar");
+    int vh = l.vis.bottom - l.vis.top;
+    check(area.top <= bar.top - vh / 42, "the status area has room for a caption line above the bar");
+    check(area.top > l.vis.top + vh / 2, "the caption stays near the bottom, clear of the art");
+    std::vector<uint32_t> base(size_t(1920) * 1080, 0x101010), plain = base, text = base;
+    splash_paint_status(plain.data(), 1920, 1080, 0.5, L"");
+    splash_paint_status(text.data(), 1920, 1080, 0.5, L"Checking monitor 120.0064 Hz");
+    size_t differ = 0, outside = 0;
+    for (int y = 0; y < 1080; y++)
+        for (int x = 0; x < 1920; x++) {
+            size_t i = size_t(y) * 1920 + x;
+            bool inside = x >= area.left && x < area.right && y >= area.top && y < area.bottom;
+            if (text[i] != plain[i]) (inside && y < bar.top ? differ : outside)++;
+            if (!inside && plain[i] != base[i]) outside++;
+        }
+    check(differ > 200, "the caption is drawn above the bar");
+    check(outside == 0, "the status line only touches its own area");
+    splash_set_theme(vortex_theme());
+    RECT vbar = splash_bar_area(1920, 1080), varea = splash_status_area(1920, 1080);
+    check(varea.top < vbar.top && varea.bottom >= vbar.bottom, "the Vortex loading screen gets a caption line too");
+}
+
+static Art solid_art(int w, int h, uint32_t argb, int pad) {
+    Art a;
+    a.w = w + 2 * pad;
+    a.h = h + 2 * pad;
+    a.px.assign(size_t(a.w) * a.h, 0xff00ff00u);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) a.px[size_t(y + pad) * a.w + x + pad] = argb;
+    return a;
+}
+
+static void test_art_place() {
+    Art canvas;
+    canvas.w = 40;
+    canvas.h = 30;
+    canvas.px.assign(size_t(40) * 30, 0xff000000u);
+    Art red = solid_art(10, 5, 0xffff0000u, 1);
+    art_place(canvas, red, {1, 0, 0, 1, 7, 3}, ArtBlend::Normal, 1.0, 0, 30, 1);
+    check((canvas.px[size_t(3) * 40 + 7] & 0xffffff) == 0xff0000 && (canvas.px[size_t(7) * 40 + 16] & 0xffffff) == 0xff0000, "a layer lands where the game's animation puts it");
+    check((canvas.px[size_t(3) * 40 + 6] & 0xffffff) == 0 && (canvas.px[size_t(8) * 40 + 7] & 0xffffff) == 0 && (canvas.px[size_t(3) * 40 + 17] & 0xffffff) == 0,
+          "the texture's padding border is never drawn");
+    std::fill(canvas.px.begin(), canvas.px.end(), 0xff000000u);
+    art_place(canvas, red, {0, 1, -1, 0, 20, 2}, ArtBlend::Normal, 1.0, 0, 30, 1);
+    check((canvas.px[size_t(2) * 40 + 19] & 0xffffff) == 0xff0000 && (canvas.px[size_t(11) * 40 + 16] & 0xffffff) == 0xff0000 && (canvas.px[size_t(2) * 40 + 21] & 0xffffff) == 0,
+          "a rotated petal is turned the way the game turns it");
+    std::fill(canvas.px.begin(), canvas.px.end(), 0xff202020u);
+    Art blue = solid_art(4, 4, 0xff0000c0u, 1);
+    art_place(canvas, blue, {1, 0, 0, 1, 0, 0}, ArtBlend::Add, 1.0, 0, 30, 1);
+    check((canvas.px[size_t(1) * 40 + 1] & 0xffffff) == 0x2020e0, "light streaks add their light onto what is under them");
+    Art half = solid_art(4, 4, 0x80800000u, 1);
+    std::fill(canvas.px.begin(), canvas.px.end(), 0xff000000u);
+    art_place(canvas, half, {1, 0, 0, 1, 0, 0}, ArtBlend::Normal, 1.0, 0, 30, 1);
+    uint32_t r = (canvas.px[size_t(1) * 40 + 1] >> 16) & 255;
+    check(r >= 126 && r <= 130, "half-transparent art blends half over what is under it");
+    std::fill(canvas.px.begin(), canvas.px.end(), 0xff000000u);
+    Art big = solid_art(40, 30, 0xffffffffu, 1);
+    art_place(canvas, big, {1, 0, 0, 1, 0, 0}, ArtBlend::Normal, 1.0, 10, 20, 1);
+    check((canvas.px[size_t(9) * 40 + 5] & 0xffffff) == 0 && (canvas.px[size_t(10) * 40 + 5] & 0xffffff) == 0xffffff && (canvas.px[size_t(20) * 40 + 5] & 0xffffff) == 0,
+          "a band only shows between its edges");
+    art_shade(canvas, 10, 20, 0x000000, 0.6);
+    uint32_t g = (canvas.px[size_t(15) * 40 + 5] >> 8) & 255;
+    check(g >= 100 && g <= 104 && (canvas.px[size_t(5) * 40 + 5] & 0xffffff) == 0, "a band can be darkened like the game darkens its pattern");
+
+    Art hue = solid_art(2, 1, 0xffff0000u, 0);
+    hue.px[1] = 0x80800000u;
+    Art shifted = art_hue(hue, 1.0 / 3);
+    check(shifted.px[0] == 0xff00ff00u, "a hue shift turns the game's light the way the title animation does");
+    uint32_t sg = (shifted.px[1] >> 8) & 255;
+    check((shifted.px[1] >> 24) == 0x80 && sg >= 127 && sg <= 129 && (shifted.px[1] & 0xff00ff) == 0, "a hue shift keeps the art's transparency");
+    Art grey = solid_art(1, 1, 0xff808080u, 0);
+    check(art_hue(grey, 0.4).px[0] == 0xff808080u, "a hue shift leaves greys alone");
+    uint32_t tinted = art_hue(grey, 0.0, 0.5).px[0];
+    check(((tinted >> 16) & 255) >= 185 && ((tinted >> 8) & 255) == (tinted & 255) && (tinted & 255) <= 70, "a saturation shift tints a grey the way the title animation does");
+    check(art_hue(solid_art(1, 1, 0xffff0000u, 0), 0.0, 1.0).px[0] == 0xffff0000u, "a saturation shift stops at full colour");
+
+    Art speck;
+    speck.w = speck.h = 4;
+    speck.px.assign(16, 0xff000000u);
+    speck.px[0] = 0xffffffffu;
+    Art dot;
+    dot.w = dot.h = 1;
+    dot.px.assign(1, 0xff000000u);
+    art_place(dot, speck, {0.25, 0, 0, 0.25, 0, 0}, ArtBlend::Normal, 1.0, 0, 1, 0);
+    uint32_t avg = dot.px[0] & 255;
+    check(avg >= 10 && avg <= 22, "a shrunken petal averages all of its detail instead of picking one spot");
+
+    Art wide;
+    wide.w = 4;
+    wide.h = 1;
+    wide.px = {0xff000000u, 0xff000000u, 0xffffffffu, 0xffffffffu};
+    Art two;
+    two.w = 2;
+    two.h = 1;
+    two.px.assign(2, 0xff000000u);
+    art_place(two, wide, {0.5, 0, 0, 1, 0, 0}, ArtBlend::Normal, 1.0, 0, 1, 0);
+    check((two.px[0] & 255) == 0 && (two.px[1] & 255) == 255, "halving a picture keeps each half's own colour");
+    Art same;
+    same.w = 4;
+    same.h = 1;
+    same.px.assign(4, 0xff000000u);
+    art_place(same, wide, {1, 0, 0, 1, 0, 0}, ArtBlend::Normal, 1.0, 0, 1, 0);
+    check(same.px == wide.px, "art drawn at its own size comes out pixel for pixel");
+}
+
+static void test_splash_theme() {
+    RECT work{0, 0, 1920, 1040};
+    RECT land = first_splash_rect(work, 16, 9);
+    long lw = land.right - land.left, lh = land.bottom - land.top;
+    check(lw > lh && std::abs(double(lw) / lh - 16.0 / 9.0) < 0.01, "a landscape game opens a landscape loading screen");
+    check(land.left >= 0 && land.right <= 1920 && land.top >= 0 && land.bottom <= 1040, "the landscape loading screen fits the screen");
+    check(std::abs((land.left + land.right) / 2 - 960) <= 1 && std::abs((land.top + land.bottom) / 2 - 520) <= 1, "the landscape loading screen is centered");
+    std::vector<RECT> monitors = {{0, 0, 1920, 1080}};
+    check(same(choose_splash_rect(false, land, monitors, work, 16, 9), land), "without a remembered spot a landscape game gets the centered landscape screen");
+
+    splash_set_theme(iidx_theme());
+    SplashLayout full = splash_layout(1920, 1080);
+    check(!full.box.backdrop && full.box.x == 0 && full.box.y == 0 && full.box.w == 1920 && full.box.h == 1080, "the IIDX art fills a 1080p screen edge to edge");
+    check(std::abs(full.bar_x + full.bar_w / 2 - 960) <= 1 && full.bar_w >= 1920 * 4 / 10 && full.bar_w <= 1920 * 6 / 10, "the IIDX bar is centered and half the screen wide");
+    check(full.bar_y > 1080 * 85 / 100 && full.bar_y < 1080 * 95 / 100, "the IIDX bar sits near the bottom");
+    SplashLayout sub = splash_layout(1280, 720);
+    check(!sub.box.backdrop && sub.box.w == 1280 && sub.box.h == 720, "the IIDX art fills a 720p screen too");
+    std::vector<uint32_t> px(size_t(1920) * 1080, 0);
+    splash_paint_bar(px.data(), 1920, 1080, 1.0);
+    uint32_t mid = px[size_t(full.bar_y + full.bar_h / 2) * 1920 + full.bar_x + full.bar_w / 2];
+    check(((mid >> 16) & 255) > ((mid >> 8) & 255) && (mid & 255) > ((mid >> 8) & 255), "the IIDX bar is drawn in the game's purple and pink");
+    check(iidx_theme().fade == 0.0 && vortex_theme().fade > 0.5, "the IIDX art keeps the title's own colors to the bottom edge, the Vortex art still fades under its bar");
+
+    splash_set_theme(vortex_theme());
+    SplashLayout portrait = splash_layout(1920, 1080);
+    check(portrait.box.backdrop, "the Vortex art still shows whole over a backdrop on a landscape screen");
+    std::fill(px.begin(), px.end(), 0u);
+    splash_paint_bar(px.data(), 1920, 1080, 1.0);
+    uint32_t green = px[size_t(portrait.bar_y + portrait.bar_h / 2) * 1920 + portrait.bar_x + portrait.bar_w / 2];
+    check(((green >> 8) & 255) > ((green >> 16) & 255), "the Vortex bar stays green");
+}
+
+static void test_game_kind() {
+    check(game_kind_of(L"soundvoltex.dll") == GameKind::Vortex, "the Vortex game DLL is recognised");
+    check(game_kind_of(L"bm2dx.dll") == GameKind::Iidx, "the IIDX game DLL is recognised");
+    check(game_kind_of(L"BM2DX.DLL") == GameKind::Iidx, "game DLL names match regardless of case");
+    check(game_kind_of(L"C:\\Games\\x\\modules\\bm2dx.dll") == GameKind::Iidx, "a full module path is matched by its file name");
+    check(game_kind_of(L"gamemdx.dll") == GameKind::Unknown, "a game spicefast does not know stays unknown");
+    check(game_kind_of(nullptr) == GameKind::Unknown, "no name is unknown");
+    check(std::wstring(game_model(GameKind::Vortex)) == L"KFC", "Vortex caches are keyed by its model");
+    check(std::wstring(game_model(GameKind::Iidx)) == L"LDJ", "IIDX caches are keyed by its model");
+    std::wstring root = cache_root();
+    check(!root.empty() && root.back() == L'\\', "the cache root is a folder path");
+    std::wstring v = game_cache_dir(GameKind::Vortex), i = game_cache_dir(GameKind::Iidx);
+    check(v.rfind(root, 0) == 0 && i.rfind(root, 0) == 0, "every game caches inside the one cache folder");
+    check(v != i, "two games never share cache entries");
+    check(v.back() == L'\\' && i.back() == L'\\', "game cache folders are folder paths");
+    check(game_cache_dir(GameKind::Unknown) == root, "an unknown game only uses the shared folder");
+    set_current_game(GameKind::Iidx);
+    check(cache_dir() == i, "the running game's cache folder follows the detected game");
+    set_current_game(GameKind::Unknown);
+
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring dir = std::wstring(tmp) + L"spicefast-gameid-" + std::to_wstring(GetCurrentProcessId());
+    CreateDirectoryW(dir.c_str(), nullptr);
+    check(game_in_folder(dir) == GameKind::Unknown, "a folder without a game DLL is unknown");
+    CreateDirectoryW((dir + L"\\modules").c_str(), nullptr);
+    HANDLE f = CreateFileW((dir + L"\\modules\\bm2dx.dll").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    CloseHandle(f);
+    check(game_in_folder(dir) == GameKind::Iidx, "an IIDX data folder is recognised by modules\\bm2dx.dll");
+    check(game_in_folder(dir + L"\\") == GameKind::Iidx, "a trailing slash on the folder is fine");
+    DeleteFileW((dir + L"\\modules\\bm2dx.dll").c_str());
+    f = CreateFileW((dir + L"\\soundvoltex.dll").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    CloseHandle(f);
+    check(game_in_folder(dir) == GameKind::Vortex, "a game DLL beside spice64.exe is recognised too");
+    DeleteFileW((dir + L"\\soundvoltex.dll").c_str());
+    RemoveDirectoryW((dir + L"\\modules").c_str());
+    RemoveDirectoryW(dir.c_str());
+}
+
+static RefreshJudge::State run_frames(RefreshJudge &j, double fps, int frames, double &t, int hitch_at = -1) {
+    RefreshJudge::State s = RefreshJudge::Pending;
+    for (int i = 0; i < frames && s == RefreshJudge::Pending; i++) {
+        t += 1.0 / fps + (i == hitch_at ? 0.05 : 0.0);
+        s = j.feed(t);
+    }
+    return s;
+}
+
+static void test_refresh_judge() {
+    double t = 0;
+    RefreshJudge exact(119.982);
+    check(run_frames(exact, 119.982, 1000, t) == RefreshJudge::Exact, "a game drawing at the display's rate uses the rate Windows reports");
+    check(exact.frames() <= 80, "the rate is confirmed in well under a second");
+    check(std::fabs(exact.measured() - 119.982) < 0.01, "the frame rate the game drew at is reported");
+    t = 0;
+    RefreshJudge pending(120.0);
+    check(run_frames(pending, 120.0, 60, t) == RefreshJudge::Pending, "the rate is not decided before enough frames are seen");
+    t = 0;
+    RefreshJudge uncapped(120.0);
+    check(run_frames(uncapped, 127.0, 5000, t) == RefreshJudge::Stock, "a game drawing faster than the display measures as usual");
+    t = 0;
+    RefreshJudge half(120.0);
+    check(run_frames(half, 60.0, 5000, t) == RefreshJudge::Stock, "a game drawing at half the display rate measures as usual");
+    t = 0;
+    RefreshJudge hitch(120.0);
+    check(run_frames(hitch, 120.0, 5000, t, 30) == RefreshJudge::Exact && hitch.frames() <= 80, "one slow frame does not delay the decision");
+    t = 0;
+    RefreshJudge skipping(120.0);
+    RefreshJudge::State st = RefreshJudge::Pending;
+    for (int i = 0; i < 5000 && st == RefreshJudge::Pending; i++) {
+        t += (i % 4 == 3) ? 2.0 / 120.0 : 1.0 / 120.0;
+        st = skipping.feed(t);
+    }
+    check(st == RefreshJudge::Stock, "a game that misses every fourth refresh measures as usual");
+    {
+        RefreshJudge jittery(120.0);
+        uint32_t seed = 777;
+        RefreshJudge::State js = RefreshJudge::Pending;
+        int i = 0;
+        for (; i < 5000 && js == RefreshJudge::Pending; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            double noise = (double(seed >> 8) / double(1u << 24) - 0.5) * 2 * 0.0025;
+            js = jittery.feed(i / 120.0 + noise);
+        }
+        check(js == RefreshJudge::Exact, "a game whose frames jitter around each refresh, as with a recorder hooked in, still uses the display's rate");
+        check(i <= 600, "jittery frames are confirmed within five seconds");
+    }
+    t = 0;
+    RefreshJudge unknown(0.0);
+    check(unknown.feed(0.01) == RefreshJudge::Stock, "an unknown display rate measures as usual");
+    t = 0;
+    RefreshJudge done(120.0);
+    run_frames(done, 120.0, 1000, t);
+    check(done.feed(t + 1) == RefreshJudge::Exact, "a decision does not change afterwards");
+    check(std::fabs(refresh_hz(119982, 1000) - 119.982) < 1e-9, "the display rate is the exact fraction Windows reports");
+    check(refresh_hz(120, 0) == 0.0, "a rate with no denominator is unknown");
+}
+
+static double game_average(const std::vector<double> &times, int warm) {
+    double sum = 0;
+    int count = 0;
+    for (size_t i = warm + 358; i < times.size(); i++) {
+        sum += 358.0 / (times[i] - times[i - 358]);
+        count++;
+    }
+    return count ? sum / count : 0.0;
+}
+
+static std::vector<double> frame_times(double hz, int frames, double jitter, int missed_at = -1, double stall = 0) {
+    std::vector<double> out;
+    uint32_t seed = 12345;
+    int vsync = 0;
+    for (int i = 0; i < frames; i++) {
+        if (i == missed_at) vsync++;
+        seed = seed * 1664525u + 1013904223u;
+        double noise = (double(seed >> 8) / double(1u << 24) - 0.5) * 2 * jitter;
+        out.push_back(vsync / hz + noise + (i >= missed_at && missed_at >= 0 ? stall : 0));
+        vsync++;
+    }
+    return out;
+}
+
+static void test_cadence_fit() {
+    const double hz = 120.0067;
+    auto clean = frame_times(hz, 2860, 0.0004);
+    CadenceFit fit;
+    for (double t : clean) fit.feed(t);
+    check(std::fabs(fit.hz() / hz - 1) < 3e-6, "steady frames give the display rate within a few millionths");
+    check(fit.span() > 23, "the fit covers the whole steady run");
+
+    auto missed = frame_times(hz, 2860, 0.0004, 1500);
+    CadenceFit fit2;
+    for (double t : missed) fit2.feed(t);
+    check(std::fabs(fit2.hz() / hz - 1) < 3e-6, "a dropped frame does not change the display rate");
+    check(fit2.dropped() == 1, "a dropped frame is counted");
+    check(std::fabs(game_average(missed, 460) / hz - 1) > 100e-6, "a dropped frame throws off the game's own measurement");
+
+    auto stalled = frame_times(hz, 2860, 0.0004, 600, 0.0031);
+    CadenceFit fit3;
+    for (double t : stalled) fit3.feed(t);
+    check(fit3.span() < 20 && fit3.span() > 15, "frames off the display's beat start a new steady run");
+
+    CadenceFit unsynced;
+    uint32_t seed = 7;
+    double when = 0;
+    for (int i = 0; i < 3000; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        when += 0.005 + 0.007 * double(seed >> 8) / double(1u << 24);
+        unsynced.feed(when);
+    }
+    double got = 0;
+    check(!vblank_rate(unsynced, got), "timestamps not locked to a steady beat give no rate");
+
+    std::vector<double> real;
+    double at = 0;
+    for (int i = 0; i < 20; i++) real.push_back(at += 0.0055 + 0.0001 * (i % 15));
+    double base = at;
+    for (double t : frame_times(hz, 2400, 0.0009)) real.push_back(base + 0.009 + t);
+    CadenceFit fit4;
+    for (double t : real) fit4.feed(t);
+    check(fit4.span() > 19, "early frames drawn before the game locks to the display do not break the fit");
+    check(std::fabs(fit4.hz() / hz - 1) < 5e-6, "frames timed loosely by the game still give the display rate");
+
+    auto late = frame_times(hz, 2860, 0.0009);
+    for (size_t i = 700; i < late.size(); i += 400) late[i] += 0.0035;
+    CadenceFit fit5;
+    for (double t : late) fit5.feed(t);
+    check(fit5.span() > 23 && fit5.dropped() == 0, "a frame that runs late without missing the display's beat does not restart the fit");
+
+    CadenceFit vblanks;
+    auto ticks = frame_times(hz, 360, 0.0001);
+    for (size_t i = 0; i < ticks.size(); i++) {
+        vblanks.feed(ticks[i]);
+        if (i == 64 + 120) check(!vblank_rate(vblanks, got), "a second of vblanks is not enough to trust");
+    }
+    check(vblank_rate(vblanks, got) && std::fabs(got / hz - 1) < 5e-6, "two seconds of vblanks give the display rate within a few millionths");
+    check(vblank_matches(120.0068, 120.0), "a vblank rate a few millionths from the display's nominal rate is used");
+    check(!vblank_matches(60.0034, 120.0) && !vblank_matches(240.0136, 120.0), "a vblank rate at half or double the display's rate is never used");
+    check(!vblank_matches(120.0068, 0.0), "a vblank rate is never used when the display's rate is unknown");
+    std::vector<double> halved;
+    for (int i = 0; i < 70; i++) halved.push_back(2.0 * i / hz);
+    double resume = halved.back();
+    for (double t : frame_times(hz, 600, 0.0001)) halved.push_back(resume + 1.0 / hz + t);
+    CadenceFit recovers;
+    for (double t : halved) recovers.feed(t);
+    check(vblank_rate(recovers, got) && std::fabs(got / hz - 1) < 5e-6, "a fit that started while every other vblank was skipped recovers the full rate");
+    CadenceFit drifting;
+    auto steady = frame_times(hz, 400, 0.0001);
+    for (double t : steady) drifting.feed(t);
+    check(vblank_rate(drifting, got), "a steady run gives a rate");
+    double tail = steady.back();
+    bool withdrawn = false;
+    for (int i = 1; i <= 140 && !withdrawn; i++) {
+        drifting.feed(tail + (i - 0.5) / hz);
+        drifting.feed(tail + i / hz);
+        withdrawn = !vblank_rate(drifting, got);
+    }
+    check(withdrawn, "a fit that most new samples disagree with stops giving a rate while it measures again");
+    auto paused = frame_times(hz, 420, 0.0001, 200);
+    CadenceFit through_pause;
+    for (double t : paused) through_pause.feed(t);
+    check(vblank_rate(through_pause, got) && std::fabs(got / hz - 1) < 5e-6 && through_pause.dropped() == 1, "a vblank missed while the game is busy does not change the rate");
+}
+
+static void test_font_memo() {
+    FontMemo memo;
+    LOGFONTA a{}, b{};
+    a.lfHeight = 24;
+    std::memcpy(a.lfFaceName, "Face A", 7);
+    b = a;
+    b.lfWeight = 700;
+    int probes = 0;
+    auto probe = [&](uint32_t size, uint32_t check) {
+        return [&probes, size, check](FontIdentity &id) {
+            probes++;
+            id.size = size;
+            id.check = check;
+            return true;
+        };
+    };
+    int h1 = 0, h2 = 0;
+    FontIdentity id{};
+    check(memo.get(&h1, a, id, probe(100, 7)) && probes == 1 && id.size == 100 && id.check == 7, "font memo probes a new font");
+    id = {};
+    check(memo.get(&h1, a, id, probe(999, 9)) && probes == 1 && id.size == 100 && id.check == 7, "font memo reuses the identity for the same handle and LOGFONT");
+    check(memo.get(&h1, b, id, probe(200, 8)) && probes == 2 && id.size == 200 && id.check == 8, "font memo probes again when a handle is reused with another LOGFONT");
+    check(memo.get(&h2, a, id, probe(300, 6)) && probes == 3 && id.size == 300 && id.check == 6, "font memo keys on the handle, not only the LOGFONT");
+    auto failing = [&probes](FontIdentity &) {
+        probes++;
+        return false;
+    };
+    int h3 = 0;
+    check(!memo.get(&h3, a, id, failing) && probes == 4, "font memo reports a failed probe");
+    check(memo.get(&h3, a, id, probe(400, 5)) && probes == 5 && id.size == 400, "font memo does not remember failures");
+    memo.clear();
+    check(memo.get(&h1, a, id, probe(500, 4)) && probes == 6 && id.size == 500, "a newly added font makes every font be probed again");
+}
+
+static std::mutex opened_lock;
+static std::vector<std::wstring> opened_paths;
+static std::set<DWORD> opener_threads;
+
+static bool fake_open(const std::wstring &path) {
+    Sleep(1);
+    std::lock_guard<std::mutex> g(opened_lock);
+    opened_paths.push_back(path);
+    opener_threads.insert(GetCurrentThreadId());
+    return path.find(L"missing") == std::wstring::npos;
+}
+
+static void test_boot_files() {
+    const std::wstring root = L"C:\\Games\\Rhythm";
+    BootFiles boot(root);
+    check(boot.record(L"C:\\Games\\Rhythm\\data\\sound\\01000.ifs"), "a game file opened during boot is remembered");
+    check(!boot.record(L"c:\\games\\RHYTHM\\DATA\\sound\\01000.IFS"), "the same file in other letter case is remembered once");
+    check(!boot.record(L"C:\\Users\\someone\\Documents\\notes.txt"), "a file outside the game folder is never remembered");
+    check(!boot.record(L"C:\\Games\\RhythmOther\\data\\a.ifs"), "a neighbouring folder with a similar name is not the game folder");
+    check(!boot.record(L"C:\\Games\\Rhythm"), "the game folder itself is not a file");
+    check(boot.record(L"C:\\Games\\Rhythm\\data\\sound\\system\\0\\é.sd9"), "file names outside ASCII are remembered");
+    boot.finish();
+    check(!boot.record(L"C:\\Games\\Rhythm\\data\\late.ifs"), "files opened after the boot is over are not remembered");
+    check(boot.size() == 2, "only the boot's own game files are kept");
+
+    auto back = parse_boot_files(boot.text(), root);
+    check(back.size() == 2 && back[0] == L"C:\\Games\\Rhythm\\data\\sound\\01000.ifs" &&
+              back[1] == L"C:\\Games\\Rhythm\\data\\sound\\system\\0\\é.sd9",
+          "the next boot reads the files back in the order the game opened them");
+    check(parse_boot_files(boot.text(), L"D:\\Elsewhere").empty(), "a list from another game folder warms nothing");
+    check(parse_boot_files("\x01\x02garbage\r\n\r\nC:\\Games\\Rhythm\\..\\..\\Windows\\x.dll\r\n", root).empty(),
+          "a damaged list warms nothing outside the game");
+    check(parse_boot_files("", root).empty(), "an empty list warms nothing");
+
+    BootFiles capped(root, 3);
+    for (int i = 0; i < 10; i++) capped.record(root + L"\\data\\" + std::to_wstring(i));
+    check(capped.size() == 3, "the list stops growing at its limit");
+
+    std::vector<std::wstring> list;
+    for (int i = 0; i < 400; i++) list.push_back(root + L"\\data\\" + std::to_wstring(i));
+    list.push_back(root + L"\\data\\missing");
+    size_t warmed = warm_files(list, 8, fake_open);
+    std::set<std::wstring> unique(opened_paths.begin(), opened_paths.end());
+    check(opened_paths.size() == list.size() && unique.size() == list.size(), "every listed file is opened exactly once");
+    check(warmed == list.size() - 1, "a listed file that no longer exists is skipped");
+    check(opener_threads.size() > 1, "the files are opened on several threads at once");
+    check(warm_files({}, 8, fake_open) == 0, "an empty list finishes at once");
+
+    int calls = 0;
+    auto blocked_twice = [&]() -> HANDLE {
+        calls++;
+        if (calls <= 2) {
+            SetLastError(ERROR_SHARING_VIOLATION);
+            return INVALID_HANDLE_VALUE;
+        }
+        return reinterpret_cast<HANDLE>(42);
+    };
+    HANDLE got = open_retrying(blocked_twice, [] { return true; }, 1000);
+    check(got == reinterpret_cast<HANDLE>(42) && calls == 3, "a game open that collides with the warm-up gets its file once the warm-up lets go");
+    calls = 0;
+    got = open_retrying(blocked_twice, [] { return false; }, 1000);
+    check(got == INVALID_HANDLE_VALUE && calls == 1 && GetLastError() == ERROR_SHARING_VIOLATION,
+          "without a warm-up running a sharing failure reaches the game unchanged");
+    calls = 0;
+    auto missing = [&]() -> HANDLE {
+        calls++;
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    };
+    got = open_retrying(missing, [] { return true; }, 1000);
+    check(got == INVALID_HANDLE_VALUE && calls == 1 && GetLastError() == ERROR_FILE_NOT_FOUND, "a missing file is reported at once");
+    auto always_blocked = []() -> HANDLE {
+        SetLastError(ERROR_SHARING_VIOLATION);
+        return INVALID_HANDLE_VALUE;
+    };
+    ULONGLONG t0 = GetTickCount64();
+    got = open_retrying(always_blocked, [] { return true; }, 100);
+    ULONGLONG waited = GetTickCount64() - t0;
+    check(got == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION && waited >= 90 && waited < 1000,
+          "a file another program keeps locked fails after a short wait");
+}
+
+static void test_chart_cache() {
+    const size_t size = 64;
+    std::vector<uint8_t> a(size, 1), b(size, 2), out(size);
+    ChartCache cache(size);
+    check(cache.find(10) == nullptr, "an empty cache knows no song");
+    cache.put(10, a.data());
+    cache.put(20, b.data());
+    check(cache.find(10) && std::memcmp(cache.find(10), a.data(), size) == 0, "a song's stats come back as they were stored");
+    check(cache.dirty(), "new stats mean the cache file needs writing");
+
+    std::string file = cache.save(7);
+    ChartCache next(size);
+    check(next.load(file, 7) == 2, "the next boot reads every stored song");
+    check(next.find(20) && std::memcmp(next.find(20), b.data(), size) == 0, "stats survive the trip through the file");
+    check(next.dirty(), "a song missing from this boot is dropped at the next write");
+    next.find(10);
+    check(!next.dirty(), "when every song was used and nothing changed the file is left alone");
+    ChartCache pruned(size);
+    pruned.load(next.save(7), 7);
+    check(pruned.size() == 2, "songs used this boot are kept");
+
+    ChartCache only(size);
+    only.load(file, 7);
+    only.find(20);
+    ChartCache after(size);
+    check(after.load(only.save(7), 7) == 1 && after.find(10) == nullptr, "songs gone from the game are dropped from the file");
+
+    ChartCache other(size);
+    check(other.load(file, 8) == 0 && other.find(10) == nullptr, "stats from another game build are ignored");
+    ChartCache wide(size * 2);
+    check(wide.load(file, 7) == 0, "stats of another size are ignored");
+    std::string bent = file;
+    bent[bent.size() / 2] ^= 0x40;
+    ChartCache broken(size);
+    check(broken.load(bent, 7) == 0, "a damaged file is ignored");
+    ChartCache cut(size);
+    check(cut.load(file.substr(0, file.size() - 3), 7) == 0, "a cut-off file is ignored");
+    check(ChartCache(size).load("", 7) == 0, "a missing file means an empty cache");
+
+    uint8_t song[16] = {1, 2, 3};
+    ChartStat stats[3] = {{0, 100, 5}, {-1, 0, 0}, {-1, 0, 0}};
+    uint64_t k1 = chart_key(7, song, sizeof(song), stats, 3);
+    check(k1 == chart_key(7, song, sizeof(song), stats, 3), "the same song and files give the same key");
+    stats[0].mtime = 6;
+    check(chart_key(7, song, sizeof(song), stats, 3) != k1, "a chart file written again gives a new key");
+    stats[0].mtime = 5;
+    stats[0].size = 101;
+    check(chart_key(7, song, sizeof(song), stats, 3) != k1, "a chart file of another size gives a new key");
+    stats[0].size = 100;
+    stats[2].rc = 0;
+    check(chart_key(7, song, sizeof(song), stats, 3) != k1, "a new chart file next to the old one gives a new key");
+    stats[2].rc = -1;
+    song[3] = 9;
+    check(chart_key(7, song, sizeof(song), stats, 3) != k1, "changed song data gives a new key");
+    song[3] = 0;
+    check(chart_key(8, song, sizeof(song), stats, 3) != k1, "another game build gives a new key");
+}
+
+static void write_file(const std::wstring &path, const char *text) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    DWORD put = 0;
+    WriteFile(f, text, DWORD(std::strlen(text)), &put, nullptr);
+    CloseHandle(f);
+}
+
+static void test_change_tokens() {
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring dir = std::wstring(tmp) + L"spicefast-change-test\\";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    CreateDirectoryW((dir + L"01000").c_str(), nullptr);
+    write_file(dir + L"01000.ifs", "abcd");
+    write_file(dir + L"01000\\01000.1", "chart");
+    ChangeIndex first;
+    check(first.load(dir), "the sound folder can be listed");
+    uint64_t archive = first.change(L"01000.ifs"), loose = first.change(L"01000\\01000.1");
+    check(archive != 0 && loose != 0, "existing chart files have a change token");
+    check(first.change(L"01001.ifs") == 0 && first.change(L"01001\\01001.1") == 0, "missing chart files have none");
+    check(first.change(L"01000.IFS") == archive, "letter case does not matter");
+
+    HANDLE f = CreateFileW((dir + L"01000.ifs").c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    FILETIME c, a, w;
+    GetFileTime(f, &c, &a, &w);
+    Sleep(20);
+    DWORD put = 0;
+    WriteFile(f, "abce", 4, &put, nullptr);
+    SetFileTime(f, &c, &a, &w);
+    CloseHandle(f);
+    ChangeIndex second;
+    second.load(dir);
+    check(second.change(L"01000.ifs") != archive, "a chart rewritten with its old size and modification time is noticed");
+    check(second.change(L"01000\\01000.1") == loose, "untouched charts keep their token");
+    check(!ChangeIndex().load(dir + L"nowhere\\"), "a missing sound folder cannot be listed");
+
+    uint64_t before = second.change(L"01000.ifs");
+    CreateHardLinkW((dir + L"01000\\alias.bin").c_str(), (dir + L"01000.ifs").c_str(), nullptr);
+    HANDLE g = CreateFileW((dir + L"01000\\alias.bin").c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    GetFileTime(g, &c, &a, &w);
+    Sleep(20);
+    WriteFile(g, "abcf", 4, &put, nullptr);
+    SetFileTime(g, &c, &a, &w);
+    CloseHandle(g);
+    ChangeIndex third;
+    third.load(dir);
+    check(third.change(L"01000.ifs") != before, "a chart rewritten through another name for the same file is noticed");
+    DeleteFileW((dir + L"01000\\alias.bin").c_str());
+
+    DeleteFileW((dir + L"01000\\01000.1").c_str());
+    RemoveDirectoryW((dir + L"01000").c_str());
+    DeleteFileW((dir + L"01000.ifs").c_str());
+    RemoveDirectoryW(dir.c_str());
+}
+
+
+static void test_font_prep() {
+    std::vector<uint8_t> a(5000), b(5000), c(7000);
+    for (size_t i = 0; i < a.size(); i++) a[i] = uint8_t(i * 7);
+    b = a;
+    b[4999] ^= 1;
+    for (size_t i = 0; i < c.size(); i++) c[i] = uint8_t(i * 13);
+    check(font_hash(a.data(), a.size()) == font_hash(a.data(), a.size()) && font_hash(a.data(), a.size()) != font_hash(b.data(), b.size()),
+          "font hashes are stable and tell apart fonts that differ in one byte");
+
+    std::vector<FontSeen> list = {{a.size(), font_hash(a.data(), a.size()), L"data\\font\\\u3042.ttc"}, {c.size(), font_hash(c.data(), c.size()), L"data\\font\\c.ttf"}};
+    auto back = load_fonts(save_fonts(list));
+    check(back.size() == 2 && back[0].size == a.size() && back[0].hash == list[0].hash && back[0].path == list[0].path && back[1].path == list[1].path,
+          "the list of fonts the game registered survives a save and load, including non-ASCII names");
+    check(load_fonts("garbage\n12 x\n").empty(), "a damaged font list prepares nothing");
+
+    FontPrep prep;
+    prep.expect(list);
+    int fake_a = 1, fake_c = 2;
+    prep.provide(0, a, &fake_a, 3);
+    prep.provide(1, c, &fake_c, 1);
+    uint32_t count = 0;
+    check(prep.claim(b.data(), uint32_t(b.size()), &count, 0) == nullptr, "a font whose bytes differ from the prepared one is registered by the game itself");
+    check(prep.claim(a.data(), uint32_t(a.size()), &count, 0) == &fake_a && count == 3, "a font the game registers again is handed the copy prepared before it asked, with its font count");
+    check(prep.claim(a.data(), uint32_t(a.size()), &count, 0) == nullptr, "a prepared font is handed out only once");
+    auto left = prep.unclaimed();
+    check(left.size() == 1 && left[0] == &fake_c, "fonts the game never asked for are released after boot");
+
+    FontPrep late;
+    late.expect(list);
+    std::thread worker([&] {
+        Sleep(30);
+        late.provide(0, a, &fake_a, 1);
+    });
+    check(late.claim(a.data(), uint32_t(a.size()), &count, 2000) == &fake_a, "the game waits for a font that is still being prepared");
+    worker.join();
+    check(late.claim(c.data(), uint32_t(c.size()), &count, 20) == nullptr, "the game registers a font itself when its preparation does not finish in time");
+    late.provide(1, c, &fake_c, 1);
+    left = late.unclaimed();
+    check(left.size() == 1 && left[0] == &fake_c, "a font prepared after the game gave up on it is still released");
+
+    FontPrep ended;
+    ended.expect(list);
+    ended.unclaimed();
+    check(!ended.provide(0, a, &fake_a, 1), "a font prepared after boot has ended is not kept, so it can be released");
+
+    FontPrep failed;
+    failed.expect(list);
+    failed.provide(0, {}, nullptr, 0);
+    check(failed.claim(a.data(), uint32_t(a.size()), &count, 1000) == nullptr && failed.unclaimed().empty(), "a font that could not be prepared is registered by the game itself");
+
+    FontPrep record;
+    record.seen(a.data(), uint32_t(a.size()));
+    record.seen(c.data(), uint32_t(c.size()));
+    auto seen = record.calls();
+    check(seen.size() == 2 && seen[0].size == a.size() && seen[0].hash == list[0].hash && seen[1].hash == list[1].hash, "each font the game registers is remembered in order");
+}
+
+static void test_sound_ids() {
+    auto ids = sound_ids({L"01000.ifs", L"01000-p0.ifs", L"01000", L"01001.IFS", L"abc", L"1234.ifs", L"99999x", L"02000-p0.ifs", L"03000.1"});
+    check(ids == std::vector<int>({1000, 1001, 2000, 3000}), "song numbers are read from the sound folder's file and folder names, once each, in order");
+    check(sound_ids({}).empty(), "an empty sound folder names no songs");
+}
+
+static void test_outline_pass() {
+    uint32_t seed = 7;
+    auto next = [&] { return seed = seed * 1664525u + 1013904223u; };
+    bool same = true;
+    int cases = 0;
+    for (int round = 0; round < 300; round++) {
+        int pitch4 = 8 + int(next() % 40), rows = 8 + int(next() % 40);
+        int x0 = int(next() % 4), y0 = int(next() % 4);
+        int w = int(next() % (pitch4 - x0 + 1)), h = int(next() % (rows - y0 + 1));
+        int passes = 1 + int(next() % 3);
+        uint32_t strength = next() % 256, color = next() & (round % 2 ? 0xffffffffu : 0x00ffffffu);
+        std::vector<uint32_t> a(size_t(pitch4) * rows);
+        for (auto &px : a) px = (next() % 3 == 0) ? 0 : next();
+        auto b = a;
+        outline_reference(a.data(), pitch4 * 4, x0, y0, w, h, passes, strength, color);
+        outline_fast(b.data(), pitch4 * 4, x0, y0, w, h, passes, strength, color);
+        same = same && a == b;
+        cases++;
+    }
+    check(same && cases == 300, "the fast outline pass gives the same pixels as the game's own loop");
+    std::vector<uint32_t> one = {0xff000000u, 0, 0, 0};
+    outline_reference(one.data(), 8, 0, 0, 2, 2, 1, 255, 0x123456);
+    check(one[0] == 0x00123456u && one[1] == 0xff123456u && one[2] == 0xff123456u && one[3] == 0xff123456u,
+          "an outline pass takes the strongest neighbour and leaves out the pixel itself");
+}
+
+static void test_upload_queue() {
+    int dev, a, b, c, x, y;
+    UploadQueue q;
+    check(!q.active(), "uploads go straight through outside a deferral scope");
+    q.enter();
+    check(q.active(), "uploads are held inside a deferral scope");
+    check(q.add(&dev, &a, &x), "the first upload of a texture pair is held");
+    check(!q.add(&dev, &a, &x), "a repeated upload of the same pair is merged into the held one");
+    check(q.add(&dev, &b, &y), "a different pair is held separately");
+    check(q.add(&dev, &a, &y), "the same source sent to another texture is held separately");
+    q.enter();
+    q.add(&dev, &c, &x);
+    check(!q.leave(), "an inner scope does not send anything");
+    check(q.active(), "the outer scope still holds uploads");
+    check(q.leave(), "the outermost scope sends the held uploads");
+    auto sent = q.take();
+    check(sent.size() == 4 && sent[0].src == &a && sent[0].dst == &x && sent[1].src == &b && sent[2].dst == &y && sent[3].src == &c,
+          "held uploads are sent once each in their original order");
+    check(q.take().empty() && !q.active(), "nothing is held after sending");
+    q.enter();
+    check(q.add(&dev, &a, &x), "a pair sent earlier is held again in a later scope");
+    q.leave();
+    q.take();
+}
+
+static std::vector<double> drawn(double hz, double seconds, double jitter, uint32_t seed, int skip_every = 0) {
+    std::vector<double> out;
+    int total = int(seconds * hz);
+    for (int i = 0; i < total; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        if (skip_every && i % skip_every == skip_every - 1) continue;
+        out.push_back(0.4 + i / hz + (double(seed >> 8) / double(1u << 24) - 0.5) * 2 * jitter);
+    }
+    return out;
+}
+
+static bool locked(const std::vector<double> &times, double vblank_hz) {
+    FrameRun run;
+    for (double t : times) run.feed(t);
+    double hz = 0, span = 0;
+    return run.locked(vblank_hz, hz, span);
+}
+
+static void test_frame_lock() {
+    const double hz = 120.0067;
+    bool every = true;
+    for (uint32_t seed = 1; seed <= 40; seed++) every = locked(drawn(hz, 4.0, 0.0009, seed), hz) && every;
+    check(every, "a game drawing one frame per refresh is confirmed every time, even with loosely timed frames");
+    check(locked(drawn(hz, 6.0, 0.0009, 5, 240), hz), "a game that misses a refresh every two seconds still draws on the display's refresh and is confirmed");
+    bool stalled = true;
+    for (uint32_t seed = 1; seed <= 20; seed++) stalled = locked(drawn(hz, 3.5, 0.0009, seed, 60), hz) && stalled;
+    check(stalled, "a game stalled for one refresh every half second, like under a capture tool, is still confirmed within the first seconds");
+    double got = 0, span = 0;
+    FrameRun skipping;
+    for (double t : drawn(hz, 4.0, 0.0002, 5, 60)) skipping.feed(t);
+    check(skipping.locked(hz, got, span) && std::fabs(got - hz) < 0.002, "missed refreshes do not bend the measured rate");
+    auto early = drawn(hz, 6.0, 0.0009, 5);
+    early.erase(early.begin() + 200);
+    check(locked(early, hz), "after a hitch early in the check, the check still confirms");
+    check(!locked(drawn(hz, 6.0, 0.0009, 5, 10), hz), "a game missing every tenth refresh is too unsteady to confirm");
+    bool caught = true;
+    for (uint32_t seed = 1; seed <= 40; seed++)
+        caught = !locked(drawn(119.5, 4.0, 0.0009, seed), hz) && !locked(drawn(119.9, 4.0, 0.0009, seed), hz) && !locked(drawn(120.04, 4.0, 0.0009, seed), hz) && caught;
+    check(caught, "a game held to a frame cap instead of the display's refresh is never confirmed");
+    check(!locked(drawn(hz / 2, 6.0, 0.0009, 3), hz), "a game drawing every other refresh is never confirmed");
+    std::vector<double> doubled;
+    for (double t : drawn(hz, 4.0, 0.0001, 3)) {
+        doubled.push_back(t);
+        doubled.push_back(t + 0.3 / hz);
+    }
+    check(!locked(doubled, hz), "a game drawing two frames per refresh is never confirmed");
+    check(!locked(drawn(hz, 2.5, 0.0009, 3), hz), "less than three seconds of frames is not enough to confirm");
+    check(!locked(drawn(hz, 4.0, 0.0009, 3), 0.0), "frames are never confirmed without a vblank rate");
+    std::vector<double> settling = {0.0, 0.05, 0.061, 0.2, 0.25};
+    for (double t : drawn(hz, 4.0, 0.0009, 4)) settling.push_back(t + 0.3);
+    check(locked(settling, hz), "a few uneven frames as the check starts do not stop the confirmation");
+    std::vector<double> recovered = drawn(hz, 0.5, 0.0003, 7);
+    double t = recovered.back() + 0.01624;
+    recovered.push_back(t);
+    for (double gap : {7.75, 6.69, 7.04, 7.40, 6.85, 6.95, 8.48, 7.24, 6.61, 8.43, 6.93, 8.08}) recovered.push_back(t += gap / 1000);
+    for (double next : drawn(hz, 3.3, 0.0003, 8)) recovered.push_back(next - 0.4 + t + 1 / hz);
+    check(locked(recovered, hz), "after a hitch, the game catching up its queued frames does not delay the confirmation");
+    std::vector<double> absorbed = drawn(hz, 3.4, 0.0002, 9);
+    const double late_ms[] = {0.55, 5.7, 5.1, 3.6, 2.5, 2.0, 0.7};
+    for (int i = 0; i < 7; i++) absorbed[50 + i] += late_ms[i] / 1000;
+    check(locked(absorbed, hz), "frames that run late but still reach their own refresh do not restart the check");
+    std::vector<double> slipped = drawn(hz, 3.4, 0.0002, 9);
+    for (int i = 0; i < 4; i++) slipped[50 + i] += late_ms[i] / 1000;
+    for (size_t i = 54; i < slipped.size(); i++) slipped[i] += 1 / hz;
+    check(locked(slipped, hz), "frames that end up a whole refresh behind just count as one missed refresh");
+    std::vector<double> extra = drawn(hz, 3.4, 0.0002, 9);
+    extra.insert(extra.begin() + 200, extra[199] + 0.3 / hz);
+    check(!locked(extra, hz), "an extra frame squeezed into one refresh restarts the check");
+    std::vector<double> hidden;
+    for (int i = 0; i < 480; i++) hidden.push_back(0.4 + i / hz);
+    hidden[30] += 0.0009;
+    hidden.erase(hidden.begin() + 200);
+    hidden.insert(hidden.begin() + 201, 0.4 + 201.3 / hz);
+    check(!locked(hidden, hz), "a lost refresh followed by a catch-up frame is never confirmed, even when the first frame ran late");
+    FrameRun carried;
+    for (double t : drawn(hz, 20.0, 0.0009, 6)) carried.feed(t);
+    carried.clear();
+    for (double t : drawn(119.9, 0.6, 0.0009, 6)) carried.feed(t + 21.0);
+    check(!carried.locked(hz, got, span), "frames from before the check never count toward confirming it");
+    check(vblank_matches(119.982, 120.0), "a display running at the game's own reference rate under a rounded 120 Hz mode is used");
+    check(!vblank_matches(120.15, 120.0), "a vblank rate well away from the display's mode is never used");
+}
+
 int main() {
     test_eventlog();
+    test_spice_event_log();
     test_s3p();
     test_prune();
-    test_hook_arg();
     test_boot_timing();
     test_bar_pace();
-    test_utility_launch();
+    test_bar_hold();
+    test_status_line();
+    test_art_place();
+    test_utility_cmdline();
     test_instance_lock_name();
     test_instance_lock();
     test_game_windows();
     test_exclusive_fullscreen();
     test_splash_rect();
+    test_splash_above_game();
     test_window_rect_file();
     test_fit_art();
+    test_splash_theme();
+    test_game_kind();
+    test_refresh_judge();
+    test_cadence_fit();
+    test_font_memo();
+    test_boot_files();
+    test_chart_cache();
+    test_change_tokens();
+    test_upload_queue();
+    test_font_prep();
+    test_sound_ids();
+    test_outline_pass();
+    test_frame_lock();
     if (failures == 0) std::printf("units: all tests passed\n");
     return failures == 0 ? 0 : 1;
 }
