@@ -350,11 +350,7 @@ static bool apply(const Module &game) {
         }
     }
     if (!slot) return hook("property cache", nullptr, nullptr, nullptr);
-    wchar_t *local = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) return hook("property cache", nullptr, nullptr, nullptr);
-    dir = std::wstring(local) + L"\\spicefast\\cache\\";
-    CoTaskMemFree(local);
-    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    dir = cache_dir();
     tls = TlsAlloc();
     if (tls == TLS_OUT_OF_INDEXES) return hook("property cache", nullptr, nullptr, nullptr);
     verify_all = GetFileAttributesW((dir + L"verify").c_str()) != INVALID_FILE_ATTRIBUTES;

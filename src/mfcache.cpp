@@ -474,10 +474,8 @@ void mfcache_report() {
 
 static bool apply(const Module &game) {
     void **slot = find_iat_slot(game, "MFReadWrite.dll", "MFCreateSourceReaderFromByteStream");
-    wchar_t *local = nullptr;
-    if (!slot || FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) return hook("sound cache", nullptr, nullptr, nullptr);
-    std::wstring base = std::wstring(local) + L"\\spicefast\\cache\\";
-    CoTaskMemFree(local);
+    if (!slot) return hook("sound cache", nullptr, nullptr, nullptr);
+    std::wstring base = cache_dir();
     dir = base + L"pcm\\";
     SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
     verify = GetFileAttributesW((base + L"verify-pcm").c_str()) != INVALID_FILE_ATTRIBUTES;

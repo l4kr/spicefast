@@ -24,23 +24,12 @@ void InstanceLock::publish_pid(DWORD pid) {
     if (view_) InterlockedExchange(&view_->pid, static_cast<LONG>(pid));
 }
 
-void InstanceLock::mark_failed() {
-    if (view_) InterlockedExchange(&view_->failed, 1);
-}
-
-bool InstanceLock::share_with(HANDLE process) const {
-    if (!handle_ || !process) return false;
-    HANDLE dup = nullptr;
-    return DuplicateHandle(GetCurrentProcess(), handle_, process, &dup, 0, FALSE, DUPLICATE_SAME_ACCESS) != 0;
-}
-
 DWORD InstanceLock::existing_pid(DWORD wait_ms) const {
     if (!view_) return 0;
     ULONGLONG deadline = GetTickCount64() + wait_ms;
     for (;;) {
         LONG pid = InterlockedCompareExchange(&view_->pid, 0, 0);
         if (pid != 0) return static_cast<DWORD>(pid);
-        if (InterlockedCompareExchange(&view_->failed, 0, 0) != 0) return 0;
         if (GetTickCount64() >= deadline) return 0;
         Sleep(20);
     }
@@ -56,6 +45,21 @@ void InstanceLock::release() {
         handle_ = nullptr;
     }
     exists_ = false;
+}
+
+bool yield_to_running(InstanceLock &lock, const std::wstring &name, DWORD self, DWORD &other) {
+    other = 0;
+    if (!lock.acquire(name)) return false;
+    DWORD pid = lock.already_running() ? lock.existing_pid(2000) : 0;
+    HANDLE process = pid && pid != self ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr;
+    bool alive = process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+    if (process) CloseHandle(process);
+    if (!alive) {
+        lock.publish_pid(self);
+        return false;
+    }
+    other = pid;
+    return true;
 }
 
 struct WindowSearch {

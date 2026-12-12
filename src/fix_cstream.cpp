@@ -143,12 +143,8 @@ static bool apply(const Module &) {
     auto f = avs ? GetProcAddress(avs, "XCgsqzn0000133") : nullptr;
     auto d = avs ? GetProcAddress(avs, "XCgsqzn0000134") : nullptr;
     if (!c || !o || !f || !d) return hook("lz decoder", nullptr, nullptr, nullptr);
-    wchar_t *local = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) {
-        verify = GetFileAttributesW((std::wstring(local) + L"\\spicefast\\cache\\verify-lz").c_str()) != INVALID_FILE_ATTRIBUTES;
-        verify_prefetch = GetFileAttributesW((std::wstring(local) + L"\\spicefast\\cache\\verify-prefetch").c_str()) != INVALID_FILE_ATTRIBUTES;
-        CoTaskMemFree(local);
-    }
+    verify = GetFileAttributesW((cache_root() + L"verify-lz").c_str()) != INVALID_FILE_ATTRIBUTES;
+    verify_prefetch = GetFileAttributesW((cache_root() + L"verify-prefetch").c_str()) != INVALID_FILE_ATTRIBUTES;
     return hook("lz create", c, reinterpret_cast<void *>(create_hook), reinterpret_cast<void **>(&create_orig)) &&
            hook("lz operate", o, reinterpret_cast<void *>(operate_hook), reinterpret_cast<void **>(&operate_orig)) &&
            hook("lz finish", f, reinterpret_cast<void *>(finish_hook), reinterpret_cast<void **>(&finish_orig)) &&

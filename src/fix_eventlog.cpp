@@ -82,6 +82,10 @@ static bool apply(const Module &game) {
     auto read_slot = find_iat_slot(game, "ADVAPI32.dll", "ReadEventLogA");
     auto close_slot = find_iat_slot(game, "ADVAPI32.dll", "CloseEventLog");
     if (!read_slot || !close_slot) return hook("event log", nullptr, nullptr, nullptr);
+    if (spice_handles_event_log(*read_slot)) {
+        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "event log: spice already skips the scan");
+        return true;
+    }
     if (!g_dry_run) {
         snapshot_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         cache.set_snapshot(snapshot_for);

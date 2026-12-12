@@ -9,6 +9,7 @@
 #include "MinHook.h"
 #include "fixes.h"
 #include "spicesdk.h"
+#include "splash_d3d.h"
 
 using NextThreadFn = LONG(NTAPI *)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
 using SnapFn = HANDLE(WINAPI *)(DWORD, DWORD);
@@ -110,9 +111,7 @@ static std::map<std::wstring, std::wstring> hid_cache;
 static bool hid_loaded = false;
 
 static std::wstring hid_cache_file() {
-    wchar_t local[MAX_PATH];
-    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH)) return {};
-    return std::wstring(local) + L"\\spicefast\\cache\\hid.txt";
+    return cache_root() + L"hid.txt";
 }
 
 static bool is_hid_path(const std::wstring &p) {
@@ -211,133 +210,50 @@ static HMODULE self_module() {
 }
 
 static void game_loaded(HMODULE m) {
-    if (m && m == self_module() && GetModuleHandleW(L"soundvoltex.dll")) {
+    if (m && m == self_module() && find_game_dll().module) {
         DWORD err = GetLastError();
         install();
         SetLastError(err);
     }
 }
 
-static HMODULE WINAPI loadw_hook(LPCWSTR name) {
-    HMODULE m = loadw_orig(name);
-    if (m) install_tsc();
-    game_loaded(m);
-    return m;
+using ProcFn = FARPROC(WINAPI *)(HMODULE, LPCSTR);
+static ProcFn proc_orig;
+static int init_lookups = 0, main_lookups = 0;
+
+static FARPROC WINAPI proc_hook(HMODULE m, LPCSTR name) {
+    FARPROC fn = proc_orig(m, name);
+    if (fn && IS_INTRESOURCE(name) == FALSE && m && m == find_game_dll().module) {
+        bool init = std::strcmp(name, "dll_entry_init") == 0 && ++init_lookups >= 2;
+        bool main = std::strcmp(name, "dll_entry_main") == 0 && ++main_lookups >= 2;
+        if (init || main) {
+            DWORD err = GetLastError();
+            install();
+            SetLastError(err);
+        }
+    }
+    return fn;
 }
 
-static void install_nvapi(HMODULE nv);
+static void library_loaded(HMODULE m) {
+    if (!m) return;
+    DWORD err = GetLastError();
+    install_tsc();
+    splash_d3d_arm();
+    SetLastError(err);
+    game_loaded(m);
+}
+
+static HMODULE WINAPI loadw_hook(LPCWSTR name) {
+    HMODULE m = loadw_orig(name);
+    library_loaded(m);
+    return m;
+}
 
 static HMODULE WINAPI loada_hook(LPCSTR name) {
     HMODULE m = loada_orig(name);
-    if (m) install_tsc();
-    if (m && m == GetModuleHandleW(L"nvapi64.dll")) install_nvapi(m);
-    game_loaded(m);
+    library_loaded(m);
     return m;
-}
-
-using QueryFn = void *(__cdecl *)(uint32_t id);
-using SessionFn = int(__cdecl *)(void *session);
-using SetFn = int(__cdecl *)(void *session, void *profile, void *setting);
-using GetFn = int(__cdecl *)(void *session, void *profile, uint32_t id, void *setting);
-using CreateFn = int(__cdecl *)(void *session, void *info, void *out);
-
-static SessionFn load_orig, save_orig;
-static SetFn set_orig;
-static GetFn get_real;
-static CreateFn create_profile_orig, create_app_orig;
-static bool drs_changed = false;
-
-static double seconds_since(LARGE_INTEGER t0) {
-    LARGE_INTEGER f, t1;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&t1);
-    return double(t1.QuadPart - t0.QuadPart) / f.QuadPart;
-}
-
-static int __cdecl load_hook(void *session) {
-    LARGE_INTEGER t0;
-    QueryPerformanceCounter(&t0);
-    drs_changed = false;
-    int r = load_orig(session);
-    fb_log(SPICE_SDK_LOG_LEVEL_MISC, "nvidia profile: settings loaded in %.3fs", seconds_since(t0));
-    return r;
-}
-
-static int __cdecl set_hook(void *session, void *profile, void *setting) {
-    auto s = static_cast<uint8_t *>(setting);
-    uint32_t id, type, value;
-    std::memcpy(&id, s + 0x1004, 4);
-    std::memcpy(&type, s + 0x1008, 4);
-    std::memcpy(&value, s + 0x201C, 4);
-    bool same = false;
-    if (type == 0 && get_real) {
-        std::vector<uint8_t> cur(0x3020, 0);
-        std::memcpy(cur.data(), s, 4);
-        if (get_real(session, profile, id, cur.data()) == 0) {
-            uint32_t ctype, loc, predefined, cval;
-            std::memcpy(&ctype, cur.data() + 0x1008, 4);
-            std::memcpy(&loc, cur.data() + 0x100C, 4);
-            std::memcpy(&predefined, cur.data() + 0x1010, 4);
-            std::memcpy(&cval, cur.data() + 0x201C, 4);
-            same = ctype == 0 && loc == 0 && !predefined && cval == value;
-        }
-    }
-    if (!same) drs_changed = true;
-    return set_orig(session, profile, setting);
-}
-
-static int __cdecl create_profile_hook(void *session, void *info, void *out) {
-    drs_changed = true;
-    return create_profile_orig(session, info, out);
-}
-
-static int __cdecl create_app_hook(void *session, void *info, void *out) {
-    drs_changed = true;
-    return create_app_orig(session, info, out);
-}
-
-static int __cdecl save_hook(void *session) {
-    if (!drs_changed) {
-        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "nvidia profile already up to date, skipped saving driver settings");
-        return 0;
-    }
-    LARGE_INTEGER t0;
-    QueryPerformanceCounter(&t0);
-    int r = save_orig(session);
-    fb_log(SPICE_SDK_LOG_LEVEL_MISC, "nvidia profile: settings saved in %.3fs", seconds_since(t0));
-    return r;
-}
-
-static void install_nvapi(HMODULE nv) {
-    static bool done = false;
-    if (done || !nv) return;
-    done = true;
-    auto qi = reinterpret_cast<QueryFn>(GetProcAddress(nv, "nvapi_QueryInterface"));
-    if (!qi) return;
-    get_real = reinterpret_cast<GetFn>(qi(0x73BF8338));
-    struct Target {
-        uint32_t id;
-        void *detour;
-        void **orig;
-    } targets[] = {
-        {0x375DBD6B, reinterpret_cast<void *>(load_hook), reinterpret_cast<void **>(&load_orig)},
-        {0xFCBC7E14, reinterpret_cast<void *>(save_hook), reinterpret_cast<void **>(&save_orig)},
-        {0x577DD202, reinterpret_cast<void *>(set_hook), reinterpret_cast<void **>(&set_orig)},
-        {0xCC176068, reinterpret_cast<void *>(create_profile_hook), reinterpret_cast<void **>(&create_profile_orig)},
-        {0x4347A9DE, reinterpret_cast<void *>(create_app_hook), reinterpret_cast<void **>(&create_app_orig)},
-    };
-    if (!get_real) return;
-    for (auto &t : targets)
-        if (!qi(t.id)) return;
-    MH_STATUS init = MH_Initialize();
-    if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) return;
-    for (auto &t : targets) {
-        void *fn = qi(t.id);
-        if (MH_CreateHook(fn, t.detour, t.orig) != MH_OK || MH_EnableHook(fn) != MH_OK) {
-            fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "nvidia profile shortcut: hook failed, skipped");
-            return;
-        }
-    }
 }
 
 void install_spice_side() {
@@ -365,7 +281,6 @@ void install_spice_side() {
     } else {
         fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "thread list shortcut: imports not found, skipped");
     }
-    skip_spice_boot_sleep();
     auto cw = find_iat_slot(exe, "KERNEL32.dll", "CreateFileW");
     auto ca = find_iat_slot(exe, "KERNEL32.dll", "CreateFileA");
     auto hp = find_iat_slot(exe, "HID.DLL", "HidD_GetProductString");
@@ -380,4 +295,7 @@ void install_spice_side() {
     auto la = find_iat_slot(exe, "KERNEL32.dll", "LoadLibraryA");
     if (lw) patch_iat(lw, reinterpret_cast<void *>(loadw_hook), reinterpret_cast<void **>(&loadw_orig));
     if (la) patch_iat(la, reinterpret_cast<void *>(loada_hook), reinterpret_cast<void **>(&loada_orig));
+    auto gp = find_iat_slot(exe, "KERNEL32.dll", "GetProcAddress");
+    if (!gp || !patch_iat(gp, reinterpret_cast<void *>(proc_hook), reinterpret_cast<void **>(&proc_orig)))
+        fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "could not watch for the game starting; boot fixes stay off");
 }

@@ -14,8 +14,10 @@ GameWindows classify_game_windows(const std::vector<RECT> &windows);
 
 bool exclusive_fullscreen(const RECT &window, const RECT &monitor, bool d3d_full_screen);
 
-RECT first_splash_rect(const RECT &work);
-RECT choose_splash_rect(bool has_saved, const RECT &saved, const std::vector<RECT> &monitors, const RECT &primary_work);
+RECT first_splash_rect(const RECT &work, int aspect_w = 9, int aspect_h = 16);
+RECT choose_splash_rect(bool has_saved, const RECT &saved, const std::vector<RECT> &monitors, const RECT &primary_work, int aspect_w = 9, int aspect_h = 16);
+
+bool window_above(HWND mine, HWND other);
 
 bool load_window_rect(const std::wstring &file, RECT &r);
 bool save_window_rect(const std::wstring &file, const RECT &r);

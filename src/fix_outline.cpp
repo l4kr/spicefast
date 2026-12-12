@@ -152,11 +152,9 @@ static bool apply(const Module &game) {
     parse_pattern("44 8B 8C 24 ?? ?? ?? ?? 48 8D 44 24 ?? 44 8B 84 24 ?? ?? ?? ?? 48 8B 49 08 48 89 44 24 28 E8 ?? ?? ?? ?? 48 8B 47 08", p);
     auto at = find_unique(game.text, game.text_size, p);
     auto target = at ? rel32_target(at + 30, 1, 5) : nullptr;
-    wchar_t *local = nullptr;
-    if (!target || !is_entry(target) || FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)))
+    if (!target || !is_entry(target))
         return hook("outline glyphs", nullptr, nullptr, nullptr);
-    path = std::wstring(local) + L"\\spicefast\\cache\\";
-    CoTaskMemFree(local);
+    path = cache_dir();
     verify = GetFileAttributesW((path + L"verify-glyph").c_str()) != INVALID_FILE_ATTRIBUTES;
     return hook("outline glyphs", target, reinterpret_cast<void *>(render_hook), reinterpret_cast<void **>(&render_orig));
 }

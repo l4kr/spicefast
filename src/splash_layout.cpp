@@ -49,25 +49,25 @@ bool exclusive_fullscreen(const RECT &window, const RECT &monitor, bool d3d_full
     return d3d_full_screen && fills;
 }
 
-RECT first_splash_rect(const RECT &work) {
+RECT first_splash_rect(const RECT &work, int aspect_w, int aspect_h) {
     long h = height(work) * 80 / 100;
-    long w = h * 9 / 16;
+    long w = h * aspect_w / aspect_h;
     long max_w = width(work) * 90 / 100;
     if (w > max_w) {
         w = max_w;
-        h = w * 16 / 9;
+        h = w * aspect_h / aspect_w;
     }
     long x = work.left + (width(work) - w) / 2, y = work.top + (height(work) - h) / 2;
     return {x, y, x + w, y + h};
 }
 
-RECT choose_splash_rect(bool has_saved, const RECT &saved, const std::vector<RECT> &monitors, const RECT &primary_work) {
+RECT choose_splash_rect(bool has_saved, const RECT &saved, const std::vector<RECT> &monitors, const RECT &primary_work, int aspect_w, int aspect_h) {
     if (has_saved && usable(saved)) {
         long cx = saved.left + width(saved) / 2, cy = saved.top + height(saved) / 2;
         for (auto &m : monitors)
             if (cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom) return saved;
     }
-    return first_splash_rect(primary_work);
+    return first_splash_rect(primary_work, aspect_w, aspect_h);
 }
 
 bool load_window_rect(const std::wstring &file, RECT &r) {
@@ -108,4 +108,13 @@ ArtBox fit_art(int frame_w, int frame_h, int art_w, int art_h) {
 
 RECT visible_art(int frame_w, int frame_h, const ArtBox &box) {
     return {std::max(0, box.x), std::max(0, box.y), std::min(frame_w, box.x + box.w), std::min(frame_h, box.y + box.h)};
+}
+
+bool window_above(HWND mine, HWND other) {
+    if (!other) return true;
+    for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (h == mine) return true;
+        if (h == other) return false;
+    }
+    return true;
 }

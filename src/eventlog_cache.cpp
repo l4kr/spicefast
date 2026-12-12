@@ -95,3 +95,10 @@ BOOL EventLogCache::read(ReadEventLogFn real, HANDLE h, DWORD flg, DWORD offset,
     if (need) *need = 0;
     return TRUE;
 }
+
+bool spice_handles_event_log(const void *read_target) {
+    HMODULE owner = nullptr;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(read_target), &owner) &&
+           owner == GetModuleHandleW(nullptr);
+}
+

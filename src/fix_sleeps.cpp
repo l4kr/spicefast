@@ -49,17 +49,4 @@ static bool apply(const Module &game) {
     return patch_bytes("watchdog start sleep", hit + 1, &zero, 4);
 }
 
-void skip_spice_boot_sleep() {
-    Module exe = load_module(nullptr);
-    auto s = exe.rdata ? find_cstring(exe, "prop/avs-config.xml") : nullptr;
-    auto refs = s ? find_rip_refs(exe, s) : std::vector<const uint8_t *>{};
-    const uint8_t *begin;
-    size_t len;
-    const uint8_t *hit = refs.size() == 1 && function_of(refs[0], begin, len) ? find_sleep_100(exe, begin, len) : nullptr;
-    const uint32_t zero = 0;
-    if (hit && patch_bytes("spice boot sleep", hit + 1, &zero, 4)) {
-        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "skip spice's 100 ms pause after avs boot: on");
-    }
-}
-
 Fix fix_sleeps() { return {"skip the fixed sleep after the watchdog starts", apply}; }

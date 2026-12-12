@@ -21,8 +21,26 @@ Fix fix_bootscene();
 Fix fix_sleeps();
 Fix fix_lzprefetch();
 Fix fix_fontasync();
+Fix fix_iidxscene();
+Fix fix_monitorcheck();
+Fix fix_monitorrate();
+Fix fix_iidxlogo();
+Fix fix_bootfiles();
+Fix fix_iidxwaits();
+Fix fix_iidxcharts();
+Fix fix_iidxfonts();
+Fix fix_fontprep();
+Fix fix_iidxbackup();
+Fix fix_iidxoutline();
 
-std::vector<Fix> all_fixes() {
-    return {fix_camera(), fix_serial(), fix_backup(), fix_wave(), fix_online(), fix_warning(),
-            fix_eventlog(), fix_loader(), fix_settle(), fix_sound(), fix_propcache(), fix_cstream(), fix_mfcache(), fix_glyph(), fix_avsmem(), fix_waveasync(), fix_outline(), fix_bootscene(), fix_sleeps(), fix_lzprefetch(), fix_fontasync()};
+std::vector<Fix> fixes_for(GameKind kind) {
+    switch (kind) {
+    case GameKind::Vortex:
+        return {fix_camera(), fix_serial(), fix_backup(), fix_wave(), fix_online(), fix_warning(),
+                fix_eventlog(), fix_loader(), fix_settle(), fix_sound(), fix_propcache(), fix_cstream(), fix_mfcache(), fix_glyph(), fix_avsmem(), fix_waveasync(), fix_outline(), fix_bootscene(), fix_sleeps(), fix_lzprefetch(), fix_fontasync()};
+    case GameKind::Iidx:
+        return {fix_iidxscene(), fix_bootfiles(), fix_monitorcheck(), fix_monitorrate(), fix_iidxlogo(), fix_iidxwaits(), fix_iidxbackup(), fix_iidxcharts(), fix_iidxfonts(), fix_iidxoutline(), fix_serial(), fix_eventlog(), fix_cstream(), fix_fontprep(), fix_glyph(), fix_avsmem()};
+    default:
+        return {};
+    }
 }

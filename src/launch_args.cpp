@@ -19,26 +19,6 @@ static bool is_utility_flag(const wchar_t *arg) {
     return _wcsicmp(arg, L"cfg") == 0;
 }
 
-std::wstring hook_arg(const std::wstring &dll, const std::wstring &spice_dir) {
-    auto cut = dll.find_last_of(L"\\/");
-    std::wstring folder = cut == std::wstring::npos ? L"" : dll.substr(0, cut);
-    std::wstring name = cut == std::wstring::npos ? dll : dll.substr(cut + 1);
-    if (_wcsicmp(trimmed(folder).c_str(), trimmed(spice_dir).c_str()) == 0 && name.find(L' ') == std::wstring::npos) return name;
-    if (dll.find(L' ') == std::wstring::npos) return dll;
-    wchar_t buf[MAX_PATH];
-    DWORD n = GetShortPathNameW(dll.c_str(), buf, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return L"";
-    std::wstring shortened(buf, n);
-    return shortened.find(L' ') == std::wstring::npos ? shortened : L"";
-}
-
-bool is_utility_launch(int argc, const wchar_t *const *argv, int first) {
-    for (int i = first; i < argc; i++) {
-        if (is_utility_flag(argv[i])) return true;
-    }
-    return false;
-}
-
 bool is_utility_cmdline(const wchar_t *cmdline) {
     if (!cmdline) return false;
     const wchar_t *p = cmdline;

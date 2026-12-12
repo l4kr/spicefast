@@ -6,6 +6,8 @@
 #include <utility>
 #include <vector>
 
+#include "game_id.h"
+
 struct Module {
     HMODULE handle;
     const uint8_t *base;
@@ -34,15 +36,20 @@ bool hook(const char *what, const void *target, void *detour, void **original);
 bool patch_bytes(const char *what, const uint8_t *at, const void *bytes, size_t len);
 bool is_entry(const uint8_t *fn);
 uint8_t *near_alloc(const void *target, size_t size);
+uint8_t *near_jump(const void *from, const void *to);
 bool redirect_call(const char *what, const uint8_t *call, const void *to);
 const uint8_t *warning_ready_callback(const Module &game);
-std::vector<Fix> all_fixes();
+std::vector<Fix> fixes_for(GameKind kind);
 
 extern bool g_dry_run;
 extern std::vector<std::pair<std::string, const void *>> g_planned;
 void install();
 void install_spice_side();
 void sound_boot_finished();
+void boot_files_finished();
+void charts_finished();
+void fonts_finished();
+void outline_report();
 void lz_report();
 void glyph_flush();
 void glyph_report();
@@ -52,6 +59,7 @@ void splash_start();
 void splash_finish();
 void splash_abort();
 void splash_caching(const char *what);
+void splash_monitor(double hz, double done, bool measuring);
 void trace_install(const Module &game);
 void install_tsc();
 class LzPrefetch;
@@ -60,7 +68,8 @@ void lz_prefetch_boot_finished();
 void group_preload_boot_finished();
 void online_update_finished();
 bool wait_online_update(unsigned ms);
-void skip_spice_boot_sleep();
 const uint8_t *find_sleep_100(const Module &m, const uint8_t *fn, size_t len);
 const uint8_t *find_tsc_calibration(const Module &avs, void ***slot);
+const uint8_t *find_inline_calibration(const Module &avs, const uint8_t **resume);
 const uint8_t *find_heap_clear(const Module &avs);
+void **find_device_slot(const Module &game);
