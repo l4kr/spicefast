@@ -39,6 +39,11 @@ struct Vertex {
 };
 
 static std::mutex gate;
+static std::mutex observer_gate;
+static PresentObserver observer{};
+static std::atomic<void (*)(IDirect3DDevice9 *, IDirect3DSwapChain9 *, double, double, HRESULT)> observer_present{nullptr};
+static std::atomic<IDirect3DDevice9 *> main_device{nullptr};
+static std::atomic<IDirect3DSwapChain9 *> main_chain{nullptr};
 static std::atomic<IDirect3DDevice9Ex *> device{nullptr};
 static IDirect3DStateBlock9 *state = nullptr;
 static bool threaded = false;
@@ -79,6 +84,17 @@ static LONGLONG ticks() {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     return t.QuadPart;
+}
+
+static double qpc_seconds() {
+    static double inv_freq = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return 1.0 / double(f.QuadPart);
+    }();
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return double(t.QuadPart) * inv_freq;
 }
 
 static double since(LONGLONG then) {
@@ -327,13 +343,18 @@ static HRESULT STDMETHODCALLTYPE present_ex_hook(IDirect3DDevice9Ex *self, const
 }
 
 static HRESULT STDMETHODCALLTYPE chain_present_hook(IDirect3DSwapChain9 *self, const RECT *src, const RECT *dst, HWND wnd, const RGNDATA *dirty, DWORD flags) {
+    auto obs_fn = !ours ? observer_present.load(std::memory_order_acquire) : nullptr;
+    bool observe = obs_fn != nullptr && self == main_chain.load(std::memory_order_acquire);
     if (ours || !device.load()) {
         IDirect3DDevice9 *dev = nullptr;
         if (recording && !ours && SUCCEEDED(self->GetDevice(&dev)) && dev) {
             record(dev, self);
             dev->Release();
         }
-        return chain_present_orig(self, src, dst, wnd, dirty, flags);
+        double enter_s = observe ? qpc_seconds() : 0.0;
+        HRESULT hr = chain_present_orig(self, src, dst, wnd, dirty, flags);
+        if (observe) obs_fn(main_device.load(std::memory_order_acquire), self, enter_s, qpc_seconds(), hr);
+        return hr;
     }
     IDirect3DDevice9 *owner = nullptr;
     if (SUCCEEDED(self->GetDevice(&owner)) && owner) {
@@ -342,9 +363,12 @@ static HRESULT STDMETHODCALLTYPE chain_present_hook(IDirect3DSwapChain9 *self, c
         owner->Release();
     }
     ours = true;
+    double enter_s = observe ? qpc_seconds() : 0.0;
     HRESULT hr = chain_present_orig(self, src, dst, wnd, dirty, flags);
+    double exit_s = observe ? qpc_seconds() : 0.0;
     ours = false;
     after_present(hr);
+    if (observe) obs_fn(main_device.load(std::memory_order_acquire), self, enter_s, exit_s, hr);
     return hr;
 }
 
@@ -493,12 +517,37 @@ bool splash_d3d_covering(int head) {
     return active && head >= 0 && head < int(heads.size()) && heads[head].reached;
 }
 
+void splash_d3d_set_observer(const PresentObserver &obs) {
+    IDirect3DDevice9 *cur = nullptr;
+    {
+        std::lock_guard<std::mutex> g(observer_gate);
+        observer = obs;
+        observer_present.store(obs.on_present, std::memory_order_release);
+        cur = main_device.load(std::memory_order_acquire);
+    }
+    if (obs.on_device && cur) obs.on_device(cur);
+}
+
 static HRESULT STDMETHODCALLTYPE device_ex_hook(IDirect3D9Ex *self, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags, D3DPRESENT_PARAMETERS *pp,
                                                 D3DDISPLAYMODEEX *modes, IDirect3DDevice9Ex **out) {
     HRESULT hr = device_ex_orig(self, adapter, type, focus, flags, pp, modes, out);
-    if (SUCCEEDED(hr) && out && *out && pp && (GetModuleHandleW(L"soundvoltex.dll") || GetModuleHandleW(L"bm2dx.dll")) &&
-        splash_d3d_attach(*out, (flags & D3DCREATE_MULTITHREADED) != 0))
-        fb_log(SPICE_SDK_LOG_LEVEL_MISC, pp->Windowed ? "loading screen drawn inside the game's window" : "loading screen drawn inside the game's fullscreen display");
+    if (SUCCEEDED(hr) && out && *out && pp && (GetModuleHandleW(L"soundvoltex.dll") || GetModuleHandleW(L"bm2dx.dll"))) {
+        IDirect3DSwapChain9 *chain = nullptr;
+        if (SUCCEEDED((*out)->GetSwapChain(0, &chain)) && chain) {
+            main_chain.store(chain, std::memory_order_release);
+            chain->Release();
+        }
+        main_device.store(*out, std::memory_order_release);
+        hook_device(*out);
+        if (splash_d3d_attach(*out, (flags & D3DCREATE_MULTITHREADED) != 0))
+            fb_log(SPICE_SDK_LOG_LEVEL_MISC, pp->Windowed ? "loading screen drawn inside the game's window" : "loading screen drawn inside the game's fullscreen display");
+        void (*dev_cb)(IDirect3DDevice9 *) = nullptr;
+        {
+            std::lock_guard<std::mutex> g(observer_gate);
+            dev_cb = observer.on_device;
+        }
+        if (dev_cb) dev_cb(*out);
+    }
     return hr;
 }
 

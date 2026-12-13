@@ -6,6 +6,7 @@
 
 #include "fixes.h"
 #include "font_prep.h"
+#include "scan.h"
 #include "spicesdk.h"
 
 double fb_uptime();
@@ -58,7 +59,8 @@ DWORD WINAPI prepare(void *) {
         HANDLE h = nullptr;
         DWORD count = 0;
         auto &want = expected[i];
-        if (read_file(root + L"\\" + want.path, bytes, want.size) && bytes.size() == want.size && font_hash(bytes.data(), bytes.size()) == want.hash)
+        if (read_file(root + L"\\" + want.path, bytes, want.size) && bytes.size() == want.size &&
+            (want.hash == 0 || font_hash(bytes.data(), bytes.size()) == want.hash))
             h = real_add(bytes.data(), DWORD(bytes.size()), nullptr, &count);
         if (!prep.provide(i, std::move(bytes), h, count) && h) RemoveFontMemResourceEx(h);
     }
@@ -117,6 +119,50 @@ std::wstring game_root() {
     return cut == std::wstring::npos ? std::wstring() : dir.substr(0, cut);
 }
 
+std::vector<FontSeen> discover_fonts(const Module &game, void **slot) {
+    std::vector<FontSeen> out;
+    auto target = reinterpret_cast<const uint8_t *>(slot);
+    const uint8_t *fn = nullptr;
+    size_t fn_len = 0;
+    for (size_t i = 0; i + 6 <= game.text_size; i++) {
+        if (game.text[i] == 0xFF && game.text[i + 1] == 0x15 && rel32_target(game.text + i, 2, 6) == target) {
+            if (function_of(game.text + i, fn, fn_len)) break;
+        }
+    }
+    if (!fn || fn_len < 32) return out;
+    uint32_t table_rva = 0;
+    size_t count = 0;
+    for (size_t i = 0; i + 8 <= fn_len; i++) {
+        if (fn[i] == 0x48 && fn[i + 1] == 0x8B && fn[i + 2] == 0x8C && fn[i + 3] == 0x2B) {
+            std::memcpy(&table_rva, fn + i + 4, 4);
+        }
+        if (fn[i] == 0x48 && fn[i + 1] == 0x83 && fn[i + 2] == 0xFB && fn[i + 3] >= 8 && (fn[i + 3] % 8) == 0) {
+            count = fn[i + 3] / 8;
+        }
+    }
+    if (!table_rva || !count || count > 64) return out;
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(game.base + reinterpret_cast<const IMAGE_DOS_HEADER *>(game.base)->e_lfanew);
+    if (uint64_t(table_rva) + count * sizeof(void *) > nt->OptionalHeader.SizeOfImage) return out;
+    auto table = reinterpret_cast<const char *const *>(game.base + table_rva);
+    for (size_t i = 0; i < count; i++) {
+        const char *p = table[i];
+        if (!p || !in_rdata(game, reinterpret_cast<const uint8_t *>(p), 12)) return {};
+        if (std::strncmp(p, "/data/font/", 11) != 0) return {};
+        std::string rel_utf8(p + 1);
+        for (char &c : rel_utf8)
+            if (c == '/') c = '\\';
+        int wn = MultiByteToWideChar(CP_UTF8, 0, rel_utf8.c_str(), int(rel_utf8.size()), nullptr, 0);
+        if (wn <= 0) continue;
+        std::wstring rel(size_t(wn), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, rel_utf8.c_str(), int(rel_utf8.size()), rel.data(), wn);
+        WIN32_FILE_ATTRIBUTE_DATA st{};
+        if (!GetFileAttributesExW((root + L"\\" + rel).c_str(), GetFileExInfoStandard, &st)) continue;
+        uint64_t fsz = (uint64_t(st.nFileSizeHigh) << 32) | st.nFileSizeLow;
+        if (fsz > 0 && fsz < (128ull << 20)) out.push_back({fsz, 0, std::move(rel)});
+    }
+    return out;
+}
+
 bool apply(const Module &game) {
     const char *what = "font registration ahead of the game";
     void **slot = find_iat_slot(game, "GDI32.dll", "AddFontMemResourceEx");
@@ -124,6 +170,7 @@ bool apply(const Module &game) {
     if (!slot || root.empty()) return hook(what, nullptr, nullptr, nullptr);
     if (g_dry_run) return patch_iat(slot, nullptr, nullptr);
     expected = load_fonts(read_text(list_path()));
+    if (expected.empty()) expected = discover_fonts(game, slot);
     prep.expect(expected);
     if (!patch_iat(slot, reinterpret_cast<void *>(add_font), reinterpret_cast<void **>(&real_add))) return false;
     if (expected.empty()) splash_caching("the game's fonts");

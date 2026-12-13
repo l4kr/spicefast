@@ -22,6 +22,7 @@ static void __fastcall ready_hook(void *scene) {
         sound_boot_finished();
         mfcache_boot_finished();
         lz_report();
+        adpcm_report();
         lz_prefetch_boot_finished();
         group_preload_boot_finished();
         online_update_finished();
@@ -80,12 +81,23 @@ static bool apply(const Module &game) {
         auto dll = iat_slot_dll(game, reinterpret_cast<void **>(const_cast<uint8_t *>(rel32_target(call, 2, 6))));
         if (!dll || _stricmp(dll, "avs2-core.dll") != 0) return hook("loader idle wait", nullptr, nullptr, nullptr);
     }
-    if (rel32_target(loader_call, 2, 6) != rel32_target(poll_call, 2, 6)) return hook("loader idle wait", nullptr, nullptr, nullptr);
+    auto delay_slot = rel32_target(poll_call, 2, 6);
+    if (rel32_target(loader_call, 2, 6) != delay_slot) return hook("loader idle wait", nullptr, nullptr, nullptr);
+    Pattern pump_poll;
+    parse_pattern("E8 ?? ?? ?? ?? 90 B9 0A 00 00 00 FF 15 ?? ?? ?? ?? EB", pump_poll);
+    std::vector<const uint8_t *> extra_polls;
+    for (auto h : find_all(game.text, game.text_size, pump_poll)) {
+        if (rel32_target(h + 11, 2, 6) == delay_slot) extra_polls.push_back(h + 11);
+    }
     int32_t queue;
     std::memcpy(&queue, at + 3, 4);
 
     if (!hook("boot end", ready, reinterpret_cast<void *>(ready_hook), reinterpret_cast<void **>(&ready_orig))) return false;
-    if (g_dry_run) return patch_bytes("loader idle wait", loader_call, nullptr, 0) && patch_bytes("load poll wait", poll_call, nullptr, 0);
+    if (g_dry_run) {
+        bool ok = patch_bytes("loader idle wait", loader_call, nullptr, 0) && patch_bytes("load poll wait", poll_call, nullptr, 0);
+        for (auto ep : extra_polls) ok = patch_bytes("load pump wait", ep, nullptr, 0) && ok;
+        return ok;
+    }
 
     auto flag = near_alloc(loader_call, 16);
     if (!flag) return patch_bytes("loader idle wait", nullptr, nullptr, 0);
@@ -111,7 +123,10 @@ static bool apply(const Module &game) {
     auto loader_stub = stub_for(loader_call, loader_code, sizeof(loader_code), 2, 27);
     auto poll_stub = stub_for(poll_call, poll_code, sizeof(poll_code), 2, 16);
     timeBeginPeriod(1);
-    return point_call("loader idle wait", loader_call, loader_stub) && point_call("load poll wait", poll_call, poll_stub);
+    bool ok = point_call("loader idle wait", loader_call, loader_stub) && point_call("load poll wait", poll_call, poll_stub);
+    for (auto ep : extra_polls) ok = point_call("load pump wait", ep, poll_stub) && ok;
+    mfcache_defer_writes();
+    return ok;
 }
 
 Fix fix_loader() { return {"asset loading hands off without sleeping during boot", apply}; }

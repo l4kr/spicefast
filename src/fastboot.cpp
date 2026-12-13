@@ -294,6 +294,7 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
         GameDll loaded = find_game_dll();
         set_current_game(loaded.module ? loaded.kind : game_in_folder(folder));
         if (current_game() != GameKind::Unknown) {
+            start_tsc_early();
             splash_set_theme(current_game() == GameKind::Iidx ? iidx_theme() : vortex_theme());
             splash_start();
             splash_d3d_arm();

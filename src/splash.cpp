@@ -40,6 +40,8 @@ struct Surface {
     bool logged = false;
     bool is_main = false;
     bool building = false;
+    bool handed_over = false;
+    double usable_at = -1;
     int next_w = 0, next_h = 0;
     std::vector<uint32_t> next;
     std::atomic<bool> next_ready{false};
@@ -449,7 +451,6 @@ static void present(Surface &s, RECT r, BYTE alpha, double p, const wchar_t *tex
         s.shown = -1;
     }
     if (into) {
-        if (IsWindowVisible(s.hwnd)) ShowWindow(s.hwnd, SW_HIDE);
         take_over(into);
         GetClientRect(into, &r);
     }
@@ -506,6 +507,16 @@ static void present(Surface &s, RECT r, BYTE alpha, double p, const wchar_t *tex
     }
     if (s.is_main) draw_status(s, p, text, !blending);
     if (into && !blending) blit_all(s);
+    if (into && IsWindowVisible(s.hwnd) && s.shown >= 0 && IsWindowVisible(into) && !IsIconic(into)) {
+        RECT game{}, early{};
+        GetWindowRect(into, &game);
+        GetWindowRect(s.hwnd, &early);
+        if (s.usable_at < 0) s.usable_at = t;
+        if ((game.left <= early.left && game.top <= early.top && game.right >= early.right && game.bottom >= early.bottom) || t - s.usable_at > 1.0) {
+            ShowWindow(s.hwnd, SW_HIDE);
+            s.handed_over = true;
+        }
+    }
 }
 
 static void remember_window() {
@@ -607,7 +618,7 @@ static void tick() {
     if (has_main) game_seen = true;
     bool have_main = has_main && !exclusive_fullscreen(game.main, monitor_of(game.main), d3d_win != nullptr && d3d_win == main_hwnd);
     bool have_sub = sub_surface.hwnd && has_sub && !exclusive_fullscreen(game.sub, monitor_of(game.sub), d3d_win != nullptr && d3d_win == sub_hwnd);
-    bool early = !game_seen && d3d_win == nullptr && !IsRectEmpty(&early_rect);
+    bool early = (!game_seen || (!have_main && !main_surface.handed_over)) && d3d_win == nullptr && !IsRectEmpty(&early_rect);
     SIZE heads[2];
     int d3d = splash_d3d_heads(heads, 2);
     if (appeared_at < 0 && (have_main || early || d3d > 0)) {

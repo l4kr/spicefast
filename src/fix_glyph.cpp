@@ -212,8 +212,6 @@ static DWORD glyph_cached(HDC dc, UINT ch, UINT format, LPGLYPHMETRICS gm, DWORD
         static std::atomic<int> shown{0};
         if (shown++ < 3) fb_log(SPICE_SDK_LOG_LEVEL_MISC, "glyph: buffer %lu < cached %zu (format %u)", size, hit->data.size(), format);
     }
-    GLYPHMETRICS scratch;
-    DWORD needed = with_buffer ? glyph_orig(dc, ch, format, &scratch, 0, nullptr, mat) : 0;
     GLYPHMETRICS probe;
     std::memset(&probe, 0xCD, sizeof(probe));
     DWORD r = glyph_orig(dc, ch, format, &probe, size, buffer, mat);
@@ -221,11 +219,20 @@ static DWORD glyph_cached(HDC dc, UINT ch, UINT format, LPGLYPHMETRICS gm, DWORD
     std::memset(&untouched, 0xCD, sizeof(untouched));
     bool touched = std::memcmp(&probe, &untouched, sizeof(probe)) != 0;
     if (touched) *gm = probe;
-    if (with_buffer && (needed == GDI_ERROR || needed > size)) {
-        uncached++;
-        return r;
+    if (with_buffer) {
+        if (r == GDI_ERROR) {
+            GLYPHMETRICS scratch;
+            DWORD needed = glyph_orig(dc, ch, format, &scratch, 0, nullptr, mat);
+            if (needed == GDI_ERROR || needed > size) {
+                uncached++;
+                return r;
+            }
+        } else if (r > size) {
+            uncached++;
+            return r;
+        }
     }
-    size_t stored = with_buffer && r != GDI_ERROR ? needed : 0;
+    size_t stored = with_buffer && r != GDI_ERROR ? r : 0;
     if (hit) {
         if (verify) {
             bool same = hit->touched == uint32_t(touched) && (!touched || std::memcmp(&hit->metrics, &probe, sizeof(GLYPHMETRICS)) == 0) &&
