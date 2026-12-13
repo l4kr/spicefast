@@ -11,7 +11,7 @@ Cuts boot time for Vortex and To-DX on 64-bit spice2x by about **90%**.
    The plain Inject DLL Hooks field loads too late and gives only part of the speedup.
 3. Launch spice as usual.
 
-**First launch** and the first boot after a game update say **"Caching..."** and take longer.
+On first launch, Spicefast will cache data to %LOCALAPPDATA%\spicefast 
 
 **Uninstall:** clear **Inject Early DLL Hooks**, then delete `spicefast.dll` and `%LOCALAPPDATA%\spicefast`.
 
