@@ -2,11 +2,6 @@
 
 Cuts boot time for Vortex and To-DX on 64-bit spice2x by about **90%**.
 
-| Game | Stock | First launch | Every launch after |
-|---|---:|---:|---:|
-| Vortex | ~77 s | ~17 s | ~6 s |
-| To-DX | ~53 s | ~7 s | ~5 s |
-
 *Estimates on an SSD; times vary with your drive.*
 
 ## Getting started
