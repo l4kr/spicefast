@@ -63,33 +63,9 @@ static bool confirms(uint64_t cached, TickFn qpc, TickFn rd, uint64_t freq) {
     return off <= double(cached) * 0.002;
 }
 
-static uint64_t __fastcall calibrate_hook(TickFn qpc, uint64_t freq) {
-    uint64_t cached = cached_rate(freq);
-    TickFn rd = *rdtsc_slot;
-    if (cached && rd && confirms(cached, qpc, rd, freq)) {
-        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "cpu clock: reused the measured rate %llu, skipped the 0.5 s calibration", cached);
-        return cached;
-    }
-    splash_caching("the CPU clock rate");
-    uint64_t v = calibrate_orig(qpc, freq);
-    save_rate(freq, v);
-    return v;
-}
-
-const uint8_t *find_tsc_calibration(const Module &avs, void ***slot) {
-    Pattern p, loop;
-    parse_pattern("56 57 41 54 41 55 41 56 41 57 55 48 83 EC 20 49 BA CD CC CC CC CC CC CC CC 48 89 D0 49 89 C9 49 F7 E2 48 C1 EA 03 "
-                  "33 C9 33 C0 49 89 D6 4C 8B 05",
-                  p);
-    parse_pattern("83 FD 05 72", loop);
-    auto fn = find_unique(avs.text, avs.text_size, p);
-    if (!fn || find_all(fn, 0x80, loop).size() != 1) return nullptr;
-    if (slot) *slot = reinterpret_cast<void **>(const_cast<uint8_t *>(rel32_target(fn + 0x2D, 3, 7)));
-    return fn;
-}
-
 static HANDLE rate_ready;
 static uint64_t measured_rate;
+static uint64_t measured_freq;
 static double rate_wait_ms;
 
 static bool paired(uint64_t &tsc, LONGLONG &qpc) {
@@ -112,6 +88,7 @@ static bool paired(uint64_t &tsc, LONGLONG &qpc) {
 static DWORD WINAPI measure_rate(void *) {
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
+    measured_freq = uint64_t(f.QuadPart);
     uint64_t t0 = 0, t1 = 0;
     LONGLONG q0 = 0, q1 = 0;
     if (paired(t0, q0)) {
@@ -123,6 +100,60 @@ static DWORD WINAPI measure_rate(void *) {
     }
     SetEvent(rate_ready);
     return 0;
+}
+
+void start_tsc_early() {
+    if (rate_ready) return;
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    if (cached_rate(uint64_t(f.QuadPart)) != 0) return;
+    rate_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!rate_ready) return;
+    HANDLE t = CreateThread(nullptr, 0, measure_rate, nullptr, 0, nullptr);
+    if (!t) {
+        CloseHandle(rate_ready);
+        rate_ready = nullptr;
+        return;
+    }
+    CloseHandle(t);
+}
+
+static uint64_t __fastcall calibrate_hook(TickFn qpc, uint64_t freq) {
+    uint64_t cached = cached_rate(freq);
+    TickFn rd = *rdtsc_slot;
+    if (cached && rd && confirms(cached, qpc, rd, freq)) {
+        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "cpu clock: reused the measured rate %llu, skipped the 0.5 s calibration", cached);
+        return cached;
+    }
+    if (rate_ready && rd) {
+        LARGE_INTEGER f, a, b;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&a);
+        bool ok = WaitForSingleObject(rate_ready, 1500) == WAIT_OBJECT_0 && measured_rate && measured_freq == freq;
+        QueryPerformanceCounter(&b);
+        double wait_ms = double(b.QuadPart - a.QuadPart) * 1000.0 / double(f.QuadPart);
+        if (ok && confirms(measured_rate, qpc, rd, freq)) {
+            fb_log(SPICE_SDK_LOG_LEVEL_INFO, "cpu clock: %llu ticks per second, measured during spice's startup (waited %.0f ms for it)", measured_rate, wait_ms);
+            save_rate(freq, measured_rate);
+            return measured_rate;
+        }
+    }
+    splash_caching("the CPU clock rate");
+    uint64_t v = calibrate_orig(qpc, freq);
+    save_rate(freq, v);
+    return v;
+}
+
+const uint8_t *find_tsc_calibration(const Module &avs, void ***slot) {
+    Pattern p, loop;
+    parse_pattern("56 57 41 54 41 55 41 56 41 57 55 48 83 EC 20 49 BA CD CC CC CC CC CC CC CC 48 89 D0 49 89 C9 49 F7 E2 48 C1 EA 03 "
+                  "33 C9 33 C0 49 89 D6 4C 8B 05",
+                  p);
+    parse_pattern("83 FD 05 72", loop);
+    auto fn = find_unique(avs.text, avs.text_size, p);
+    if (!fn || find_all(fn, 0x80, loop).size() != 1) return nullptr;
+    if (slot) *slot = reinterpret_cast<void **>(const_cast<uint8_t *>(rel32_target(fn + 0x2D, 3, 7)));
+    return fn;
 }
 
 static uint64_t qpc_now() {
@@ -172,15 +203,17 @@ static bool skip_inline_calibration(const Module &avs) {
     if (!site) return false;
     auto stub = near_alloc(site, 40);
     if (!stub) return false;
-    rate_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!rate_ready) return false;
-    HANDLE t = CreateThread(nullptr, 0, measure_rate, nullptr, 0, nullptr);
-    if (!t) {
-        CloseHandle(rate_ready);
-        rate_ready = nullptr;
-        return false;
+    if (!rate_ready) {
+        rate_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!rate_ready) return false;
+        HANDLE t = CreateThread(nullptr, 0, measure_rate, nullptr, 0, nullptr);
+        if (!t) {
+            CloseHandle(rate_ready);
+            rate_ready = nullptr;
+            return false;
+        }
+        CloseHandle(t);
     }
-    CloseHandle(t);
     auto fn = reinterpret_cast<uint64_t>(&inline_rate);
     uint8_t code[40] = {0x48, 0xB8};
     std::memcpy(code + 2, &fn, 8);

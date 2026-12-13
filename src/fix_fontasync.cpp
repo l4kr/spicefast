@@ -72,6 +72,7 @@ static uint64_t __fastcall group_hook(int group, uint64_t a, uint64_t b, uint64_
     if (in_worker) return group_orig(group, a, b, c);
     int expected = 0;
     if (group == 0 && font_state.compare_exchange_strong(expected, 1)) {
+        sound_prefetch_start();
         if (thread_create(font_worker, nullptr, 0x100000, 1) <= 0) {
             font_state = 3;
             SetEvent(font_done);

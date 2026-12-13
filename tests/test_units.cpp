@@ -1,4 +1,6 @@
 #include <windows.h>
+#include <mmreg.h>
+#include <msacm.h>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -8,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "../src/adpcm.h"
+#include "../src/atlas_pack.h"
 #include "../src/boot_files.h"
 #include "../src/boot_timing.h"
 #include "../src/cache_prune.h"
@@ -921,6 +925,178 @@ static void test_cadence_fit() {
     CadenceFit through_pause;
     for (double t : paused) through_pause.feed(t);
     check(vblank_rate(through_pause, got) && std::fabs(got / hz - 1) < 5e-6 && through_pause.dropped() == 1, "a vblank missed while the game is busy does not change the rate");
+    double origin = 0, period = 0;
+    check(vblanks.phase_line(origin, period) && std::fabs(1.0 / period - hz) < 0.001 && vblanks.hz_error() > 0 && vblanks.hz_error() < 0.001,
+          "a steady vblank stream gives both its exact phase and a small statistical uncertainty");
+    CadenceFit noisy_vb;
+    for (double t : frame_times(hz, 290, 0.0015)) noisy_vb.feed(t);
+    check(!vblank_rate(noisy_vb, got), "a noisy vblank stream is not trusted at two seconds before its uncertainty shrinks");
+    for (double t : frame_times(hz, 1200, 0.0015)) noisy_vb.feed(t + 290.0 / hz);
+    check(vblank_rate(noisy_vb, got) && std::fabs(got / hz - 1) < 1e-4, "a noisy vblank stream is trusted once enough refreshes bring its uncertainty down");
+    CadenceFit monitor;
+    uint32_t ms = 5;
+    bool quick = false;
+    for (int i = 0; i < 120 * 3; i++) {
+        ms = ms * 1664525u + 1013904223u;
+        monitor.feed(i / hz + (double(ms >> 8) / double(1u << 24) - 0.5) * 0.00006);
+        if (i == 120 * 3 - 1) quick = vblank_rate(monitor, got) && std::fabs(got / hz - 1) < 5e-6;
+    }
+    check(quick, "a real monitor's steady vblanks are trusted within three seconds at its exact rate");
+
+    {
+        const double h120 = 120.0;
+        CadenceFit stepped;
+        uint32_t s = 17;
+        bool bad_accept = false;
+        bool recovered = false;
+        for (int i = 0; i < 450; i++) {
+            s = s * 1664525u + 1013904223u;
+            double jitter = (double(s >> 8) / double(1u << 24) - 0.5) * 0.00006;
+            double shift = i >= 150 ? 0.00015 : 0.0;
+            stepped.feed(i / h120 + jitter + shift);
+            if (vblank_rate(stepped, got)) {
+                if (std::fabs(got - h120) > 0.003) bad_accept = true;
+                if (i >= 400 && std::fabs(got - h120) <= 0.001) recovered = true;
+            }
+        }
+        check(!bad_accept, "a permanent 150 us wakeup shift never commits a biased rate");
+        check(recovered, "after a permanent 150 us wakeup shift the fit recovers accurately within ~2 s");
+    }
+
+    {
+        const double h120 = 120.0;
+        CadenceFit mid_step;
+        uint32_t s = 29;
+        bool bad_accept = false;
+        bool recovered = false;
+        for (int i = 0; i < 440; i++) {
+            s = s * 1664525u + 1013904223u;
+            double jitter = (double(s >> 8) / double(1u << 24) - 0.5) * 0.00006;
+            double shift = i >= 144 ? 0.00015 : 0.0;
+            mid_step.feed(i / h120 + jitter + shift);
+            if (vblank_rate(mid_step, got)) {
+                if (std::fabs(got - h120) > 0.003) bad_accept = true;
+                if (i >= 400 && std::fabs(got - h120) <= 0.001) recovered = true;
+            }
+        }
+        check(!bad_accept, "a 150 us wakeup shift right at the midpoint never commits a biased rate");
+        check(recovered, "after a midpoint wakeup shift the fit recovers accurately within ~2 s");
+    }
+
+    {
+        const double h120 = 120.0;
+        CadenceFit startup_step;
+        uint32_t s = 41;
+        for (int i = 0; i < 450; i++) {
+            s = s * 1664525u + 1013904223u;
+            double jitter = (double(s >> 8) / double(1u << 24) - 0.5) * 0.00006;
+            double shift = i >= 140 ? 0.00025 : 0.0;
+            startup_step.feed(i / h120 + jitter + shift);
+        }
+        check(vblank_rate(startup_step, got) && std::fabs(got - h120) <= 0.001, "a pre-check startup disturbance is discarded so the clean suffix commits accurately");
+        VBlankEstimate est{};
+        check(vblank_estimate(startup_step, est) && std::fabs(est.hz - h120) <= 0.001 && est.span >= 2.0 && 3.0 * est.hz_error <= 0.003,
+              "vblank_estimate returns rate, span, error and phase from the clean post-step suffix");
+        double est_period = 1.0 / est.hz;
+        double t_post = 360.0 / h120 + 0.00025;
+        double phase = (t_post - est.origin) / est_period;
+        double phase_err = std::fabs(phase - std::round(phase)) * est_period;
+        check(phase_err < 0.00002, "vblank_estimate origin matches the post-step phase modulo one period");
+        FrameRun post;
+        for (int i = 360; i < 450; i++) post.feed_sync(i / h120 + 0.00025 + 0.0004, true);
+        double fhz = 0, fspan = 0;
+        check(post.locked_sync(est.hz, est.origin, fhz, fspan), "post-step synced frames lock cleanly onto the clean suffix phase line");
+    }
+
+    {
+        const double h120 = 120.0066;
+        CadenceFit small_step;
+        uint32_t s = 53;
+        for (int i = 0; i < 624; i++) {
+            s = s * 1664525u + 1013904223u;
+            double jitter = (double(s >> 8) / double(1u << 24) - 0.5) * 0.00006;
+            double shift = i >= 564 ? 0.000047 : 0.0;
+            small_step.feed(i / h120 + jitter + shift);
+        }
+        check(vblank_rate(small_step, got) && std::fabs(got - h120) <= 0.003, "a tiny 47 us real-monitor shift stays within tolerance and commits promptly");
+    }
+
+    {
+        const double h120 = 120.0066;
+        CadenceFit astra_47;
+        uint32_t s = 117;
+        bool bad_accept = false;
+        bool recovered = false;
+        for (int i = 0; i < 440; i++) {
+            s = s * 1664525u + 1013904223u;
+            double jitter = (double(s >> 8) / double(1u << 24) - 0.5) * 0.00006;
+            double shift = i >= 144 ? 0.000047 : 0.0;
+            astra_47.feed(i / h120 + jitter + shift);
+            if (vblank_rate(astra_47, got)) {
+                if (std::fabs(got - h120) > 0.003) bad_accept = true;
+                if (i >= 400 && std::fabs(got - h120) <= 0.001) recovered = true;
+            }
+        }
+        check(!bad_accept, "seed 117 +47 us shift at frame 144 never commits more than 0.003 Hz off");
+        check(recovered, "seed 117 +47 us shift at frame 144 recovers accurately within ~2 s");
+    }
+
+    {
+        const double h120 = 120.0;
+        CadenceFit astra_two;
+        uint32_t s = 17;
+        bool bad_accept = false;
+        bool recovered = false;
+        for (int i = 0; i < 700; i++) {
+            s = s * 1664525u + 1013904223u;
+            double jitter = (double(s >> 8) / double(1u << 24) - 0.5) * 0.00006;
+            double shift = (i >= 224 ? 0.00015 : 0.0) + (i >= 424 ? 0.00015 : 0.0);
+            astra_two.feed(i / h120 + jitter + shift);
+            if (vblank_rate(astra_two, got)) {
+                if (std::fabs(got - h120) > 0.003) bad_accept = true;
+                if (i >= 675 && std::fabs(got - h120) <= 0.001) recovered = true;
+            }
+        }
+        check(!bad_accept, "seed 17 two +150 us shifts at frames 224 and 424 never commit more than 0.003 Hz off");
+        check(recovered, "seed 17 two +150 us shifts recover accurately within ~2 s after the second shift");
+        VBlankEstimate est{};
+        bool ok = vblank_estimate(astra_two, est);
+        double est_period = ok && est.hz > 0 ? 1.0 / est.hz : 0.0;
+        double t_post = 650.0 / h120 + 0.00030;
+        double phase = est_period > 0 ? (t_post - est.origin) / est_period : 0.5;
+        double phase_err = est_period > 0 ? std::fabs(phase - std::round(phase)) * est_period : 1.0;
+        check(ok && phase_err < 0.00002, "origin after two +150 us shifts matches the post-second-step phase modulo one period");
+    }
+}
+
+static void test_commit_decision() {
+    struct Probe {
+        bool ok;
+        int calls;
+    };
+    auto check_fn = [](void *ctx) -> bool {
+        auto *p = static_cast<Probe *>(ctx);
+        p->calls++;
+        return p->ok;
+    };
+    Probe fail{false, 0};
+    check(decide_commit(true, true, false, check_fn, &fail) == CommitAction::Wait && fail.calls == 1,
+          "verify mode runs final display validation before logging would commit");
+    Probe pass{true, 0};
+    check(decide_commit(true, true, false, check_fn, &pass) == CommitAction::VerifyLog && pass.calls == 1,
+          "verify mode logs would commit once final validation passes");
+    Probe repeat{true, 0};
+    check(decide_commit(true, true, true, check_fn, &repeat) == CommitAction::Wait && repeat.calls == 0,
+          "verify mode skips repeated validation after already logging");
+    Probe real_fail{false, 0};
+    check(decide_commit(true, false, false, check_fn, &real_fail) == CommitAction::Wait && real_fail.calls == 1,
+          "real mode waits when final validation fails");
+    Probe real_pass{true, 0};
+    check(decide_commit(true, false, false, check_fn, &real_pass) == CommitAction::Commit && real_pass.calls == 1,
+          "real mode commits when final validation passes");
+    Probe unlocked{true, 0};
+    check(decide_commit(false, false, false, check_fn, &unlocked) == CommitAction::Wait && unlocked.calls == 0,
+          "unlocked frames never run final validation");
 }
 
 static void test_font_memo() {
@@ -1290,14 +1466,14 @@ static void test_frame_lock() {
     bool every = true;
     for (uint32_t seed = 1; seed <= 40; seed++) every = locked(drawn(hz, 4.0, 0.0009, seed), hz) && every;
     check(every, "a game drawing one frame per refresh is confirmed every time, even with loosely timed frames");
-    check(locked(drawn(hz, 6.0, 0.0009, 5, 240), hz), "a game that misses a refresh every two seconds still draws on the display's refresh and is confirmed");
+    check(!locked(drawn(hz, 6.0, 0.0009, 5, 240), hz), "a game that misses a refresh every two seconds draws fewer frames than the display and is never confirmed");
     bool stalled = true;
-    for (uint32_t seed = 1; seed <= 20; seed++) stalled = locked(drawn(hz, 3.5, 0.0009, seed, 60), hz) && stalled;
-    check(stalled, "a game stalled for one refresh every half second, like under a capture tool, is still confirmed within the first seconds");
+    for (uint32_t seed = 1; seed <= 20; seed++) stalled = !locked(drawn(hz, 3.5, 0.0009, seed, 60), hz) && stalled;
+    check(stalled, "a game stalled for one refresh every half second is never confirmed");
     double got = 0, span = 0;
     FrameRun skipping;
     for (double t : drawn(hz, 4.0, 0.0002, 5, 60)) skipping.feed(t);
-    check(skipping.locked(hz, got, span) && std::fabs(got - hz) < 0.002, "missed refreshes do not bend the measured rate");
+    check(!skipping.locked(hz, got, span), "a game missing one refresh in sixty, drawing 118 fps on a 120 Hz display, is never confirmed");
     auto early = drawn(hz, 6.0, 0.0009, 5);
     early.erase(early.begin() + 200);
     check(locked(early, hz), "after a hitch early in the check, the check still confirms");
@@ -1331,7 +1507,7 @@ static void test_frame_lock() {
     std::vector<double> slipped = drawn(hz, 3.4, 0.0002, 9);
     for (int i = 0; i < 4; i++) slipped[50 + i] += late_ms[i] / 1000;
     for (size_t i = 54; i < slipped.size(); i++) slipped[i] += 1 / hz;
-    check(locked(slipped, hz), "frames that end up a whole refresh behind just count as one missed refresh");
+    check(!locked(slipped, hz), "frames that end up a whole refresh behind restart the check");
     std::vector<double> extra = drawn(hz, 3.4, 0.0002, 9);
     extra.insert(extra.begin() + 200, extra[199] + 0.3 / hz);
     check(!locked(extra, hz), "an extra frame squeezed into one refresh restarts the check");
@@ -1347,7 +1523,323 @@ static void test_frame_lock() {
     for (double t : drawn(119.9, 0.6, 0.0009, 6)) carried.feed(t + 21.0);
     check(!carried.locked(hz, got, span), "frames from before the check never count toward confirming it");
     check(vblank_matches(119.982, 120.0), "a display running at the game's own reference rate under a rounded 120 Hz mode is used");
+    check(early_commit_open(0, 100, 2400, true), "the first round can still commit early before the game starts averaging");
+    check(!early_commit_open(1, 100, 2400, true), "a retry after the game decided a round never commits early, even with old clean frames on record");
+    check(!early_commit_open(0, 2399, 2400, true), "the deciding frame of a round never commits early");
+    check(!early_commit_open(0, 500, 2400, false), "once the game averages its samples, an early commit is no longer possible");
     check(!vblank_matches(120.15, 120.0), "a vblank rate well away from the display's mode is never used");
+
+    const double origin = 0.4;
+    bool fast_ok = true;
+    for (uint32_t seed = 1; seed <= 40; seed++) {
+        FrameRun fast;
+        for (double t : drawn(hz, 0.55, 0.00008, seed)) fast.feed_sync(t, true);
+        double fhz = 0, fspan = 0;
+        fast_ok = fast.locked_sync(hz, origin, fhz, fspan) && fspan >= 0.45 && fast_ok;
+    }
+    check(fast_ok, "a game directly synced to the display confirms in well under a second");
+
+    FrameRun noisy_sync;
+    for (double t : drawn(hz, 0.55, 0.0004, 11)) noisy_sync.feed_sync(t, true);
+    check(!noisy_sync.locked_sync(hz, origin, got, span), "a directly synced game with high frame jitter waits longer until its uncertainty shrinks");
+    for (double t : drawn(hz, 2.0, 0.0004, 12)) noisy_sync.feed_sync(t + 0.55, true);
+    check(noisy_sync.locked_sync(hz, origin, got, span), "a jittery directly synced game still confirms once uncertainty is small");
+
+    FrameRun sync_skip;
+    for (double t : drawn(hz, 0.7, 0.00005, 5, 40)) sync_skip.feed_sync(t, true);
+    check(!sync_skip.locked_sync(hz, origin, got, span), "a directly synced game that skips a refresh never confirms early");
+
+    FrameRun unsync_flag;
+    for (double t : drawn(hz, 0.6, 0.00005, 5)) unsync_flag.feed_sync(t, false);
+    check(!unsync_flag.locked_sync(hz, origin, got, span), "frames without direct sync proof never take the sub-second path");
+
+    bool fast_caps_caught = true;
+    for (uint32_t seed = 1; seed <= 20; seed++) {
+        for (double cap : {119.5, 119.9, 120.04}) {
+            FrameRun capped;
+            for (double t : drawn(cap, 0.8, 0.00005, seed)) capped.feed_sync(t, true);
+            fast_caps_caught = !capped.locked_sync(hz, origin, got, span) && fast_caps_caught;
+        }
+    }
+    check(fast_caps_caught, "a frame cap away from the display rate never confirms on the sub-second path");
+
+    FrameRun steady_20s;
+    for (double t : drawn(hz, 20.0, 0.0005, 13)) steady_20s.feed(t);
+    check(steady_20s.steady_round(hz, got, span) && std::fabs(got - hz) < 0.005, "a steady full round settles after one round instead of retrying three more times");
+    FrameRun steady_cap;
+    for (double t : drawn(120.0, 20.0, 0.0005, 14)) steady_cap.feed(t);
+    check(steady_cap.steady_round(120.0, got, span), "a steady capped full round on a non-120 Hz display also settles after one round");
+    FrameRun hitched_round;
+    auto hr = drawn(hz, 20.0, 0.0005, 15);
+    for (size_t i = 800; i < hr.size(); i++) hr[i] += 0.25;
+    for (double t : hr) hitched_round.feed(t);
+    check(!hitched_round.steady_round(hz - 0.15, got, span), "a round bent by a hitch does not settle early and lets the game retry cleanly");
+    FrameRun short_round;
+    for (double t : drawn(hz, 5.0, 0.0005, 16)) short_round.feed(t);
+    check(!short_round.steady_round(hz, got, span), "a partial round never counts as a completed steady round");
+}
+
+static void test_vblank_pacer() {
+    const double hz = 120.0006;
+    const double period = 1.0 / hz;
+
+    VBlankPacer synced;
+    for (int i = 0; i < 80; i++) {
+        double vb = 1.0 + i * period;
+        synced.observe_present(vb - 0.001, vb + 0.0001, uint64_t(i + 1), hz, true);
+    }
+    check(!synced.active(), "a game already synced to the display never engages the vblank pacer");
+
+    VBlankPacer fast_132;
+    bool engaged_132 = false;
+    for (int i = 0; i < 60; i++) {
+        double t = 1.0 + i / 132.0;
+        uint64_t seq = uint64_t(std::floor((t - 1.0) * hz)) + 1;
+        if (fast_132.observe_present(t - 0.0002, t, seq, hz, true)) engaged_132 = true;
+    }
+    check(engaged_132 && fast_132.active() && fast_132.unsynced_fps() > 130.0, "an unsynced 132 fps game on a 120 Hz display engages the vblank pacer");
+    fast_132.note_paced(100);
+    check(fast_132.should_wait(100, true), "the pacer waits when the display has not advanced past the last paced vblank");
+    check(!fast_132.should_wait(101, true), "the pacer lets the frame proceed without waiting again once a vblank already elapsed");
+    check(!fast_132.should_wait(100, false), "the pacer stops waiting if the display no longer matches the game's rate");
+    check(fast_132.note_paced(101), "a frame finishing on the very next vblank counts as synced");
+    check(!fast_132.note_paced(103), "a frame that skipped a vblank never counts as synced");
+    check(!fast_132.note_paced(103), "a second frame on the same vblank never counts as synced");
+
+    VBlankPacer fast_123;
+    for (int i = 0; i < 60; i++) {
+        double t = 1.0 + i / 123.2;
+        uint64_t seq = uint64_t(std::floor((t - 1.0) * hz)) + 1;
+        fast_123.observe_present(t - 0.0002, t, seq, hz, true);
+    }
+    check(fast_123.active(), "an unsynced 123 fps game on a 120 Hz display also engages the vblank pacer");
+
+    VBlankPacer wrong_display;
+    for (int i = 0; i < 60; i++) {
+        double t = 1.0 + i / 132.0;
+        uint64_t seq = uint64_t(std::floor((t - 1.0) * 144.0)) + 1;
+        wrong_display.observe_present(t - 0.0002, t, seq, 144.0, false);
+    }
+    check(!wrong_display.active(), "a game on a 144 Hz display never engages the vblank pacer");
+
+    VBlankPacer slow_cap;
+    for (int i = 0; i < 80; i++) {
+        double t = 1.0 + i / 119.5;
+        uint64_t seq = uint64_t(std::floor((t - 1.0) * hz)) + 1;
+        slow_cap.observe_present(t - 0.0002, t, seq, hz, true);
+    }
+    check(!slow_cap.active(), "a game capped below the display rate never engages the vblank pacer");
+
+    for (int i = 0; i < 8; i++) {
+        double vb = 5.0 + i * period;
+        fast_132.observe_present(vb - 0.005, vb, uint64_t(500 + i), hz, true);
+    }
+    check(!fast_132.active(), "the pacer disengages automatically if native Present starts blocking on vblank again");
+}
+
+static void test_present_sync() {
+    const double hz = 120.0067;
+    const double period = 1.0 / hz;
+    PresentSync ps;
+    PresentSample s{10, 100, 100, 1.0, true};
+    check(!ps.feed(1.0 - 0.001, 1.0, s, hz), "the first hardware present stat primes the tracker");
+    s = {11, 101, 101, 1.0 + period, true};
+    check(ps.feed(1.0 + period - 0.001, 1.0 + period, s, hz), "a 1-for-1 hardware present and refresh advance is confirmed");
+    s = {12, 103, 103, 1.0 + 3 * period, true};
+    check(!ps.feed(1.0 + 3 * period - 0.001, 1.0 + 3 * period, s, hz), "a missed hardware refresh is never confirmed");
+    s = {13, 103, 103, 1.0 + 3 * period, true};
+    check(!ps.feed(1.0 + 3.3 * period - 0.001, 1.0 + 3.3 * period, s, hz), "two presents in the same refresh are never confirmed");
+    s = {14, 104, 104, 1.0 + 4 * period, false};
+    check(!ps.feed(1.0 + 4 * period - 0.001, 1.0 + 4 * period, s, hz), "unavailable present stats are never confirmed");
+    PresentSync mismatch;
+    mismatch.feed(1.0 - 0.001, 1.0, {20, 200, 200, 1.0, true}, hz);
+    check(!mismatch.feed(1.0 + period - 0.001, 1.0 + period, {21, 201, 201, 1.0 + 0.014, true}, hz),
+          "hardware sync timestamps disagreeing with the display rate are never confirmed");
+}
+
+static void test_adpcm() {
+    static const int16_t kCoefs[7][2] = {
+        {256, 0}, {512, -256}, {0, 0}, {192, 64}, {240, 0}, {460, -208}, {392, -232},
+    };
+    auto test_one = [&](uint16_t channels, uint16_t block_align, uint32_t rate, int blocks, uint32_t tail_bytes, uint32_t seed, int fill = -1) {
+        std::vector<uint8_t> wfx_buf(sizeof(WAVEFORMATEX) + 32, 0);
+        auto wfx = reinterpret_cast<ADPCMWAVEFORMAT *>(wfx_buf.data());
+        wfx->wfx.wFormatTag = WAVE_FORMAT_ADPCM;
+        wfx->wfx.nChannels = channels;
+        wfx->wfx.nSamplesPerSec = rate;
+        wfx->wfx.nBlockAlign = block_align;
+        wfx->wfx.wBitsPerSample = 4;
+        wfx->wfx.cbSize = 32;
+        uint16_t spb = uint16_t(((block_align - 7 * channels) * 2) / channels + 2);
+        wfx->wSamplesPerBlock = spb;
+        wfx->wNumCoef = 7;
+        wfx->wfx.nAvgBytesPerSec = rate * block_align / spb;
+        for (int i = 0; i < 7; i++) {
+            wfx->aCoef[i].iCoef1 = kCoefs[i][0];
+            wfx->aCoef[i].iCoef2 = kCoefs[i][1];
+        }
+        WAVEFORMATEX pcm{};
+        pcm.wFormatTag = WAVE_FORMAT_PCM;
+        pcm.nChannels = channels;
+        pcm.nSamplesPerSec = rate;
+        pcm.wBitsPerSample = 16;
+        pcm.nBlockAlign = uint16_t(channels * 2);
+        pcm.nAvgBytesPerSec = rate * pcm.nBlockAlign;
+
+        AdpcmFormat fmt{};
+        check(adpcm_parse_format(wfx, fmt), "adpcm format header is parsed");
+        check(adpcm_pcm_compatible(fmt, &pcm), "16-bit PCM destination is accepted");
+
+        HACMSTREAM stream = nullptr;
+        MMRESULT mr = acmStreamOpen(&stream, nullptr, &wfx->wfx, &pcm, nullptr, 0, 0, ACM_STREAMOPENF_NONREALTIME);
+        check(mr == 0 && stream != nullptr, "Windows msadp32.acm opens for reference comparison");
+        if (mr != 0 || !stream) return;
+
+        uint32_t src_len = uint32_t(blocks) * block_align + tail_bytes;
+        std::vector<uint8_t> src(src_len);
+        uint32_t rng = seed;
+        auto next_u32 = [&] {
+            rng = rng * 1664525u + 1013904223u;
+            return rng;
+        };
+        for (size_t off = 0; off < src_len; off += block_align) {
+            size_t rem = std::min<size_t>(block_align, src_len - off);
+            for (size_t i = 0; i < rem; i++) src[off + i] = uint8_t(next_u32() >> 24);
+            for (uint16_t ch = 0; ch < channels && ch < rem; ch++) src[off + ch] = uint8_t((next_u32() >> 24) % 7);
+            for (uint16_t ch = 0; ch < channels && size_t(channels + ch * 2 + 1) < rem; ch++) {
+                int16_t delta = int16_t(16 + ((next_u32() >> 16) % 1200));
+                if ((off / block_align) % 5 == 0) delta = int16_t(int32_t(next_u32() >> 16) - 32768);
+                std::memcpy(&src[off + channels + ch * 2], &delta, 2);
+            }
+            if (fill >= 0) {
+                std::memset(&src[off], fill, rem);
+                for (uint16_t ch = 0; ch < channels && ch < rem; ch++) src[off + ch] = 0;
+                int16_t delta = 30000;
+                for (uint16_t ch = 0; ch < channels && size_t(channels + ch * 2 + 1) < rem; ch++) std::memcpy(&src[off + channels + ch * 2], &delta, 2);
+            }
+        }
+
+        DWORD ref_dst_size = 0;
+        acmStreamSize(stream, src_len, &ref_dst_size, ACM_STREAMSIZEF_SOURCE);
+        uint32_t got_dst_size = adpcm_dst_size(fmt, src_len);
+        check(got_dst_size == ref_dst_size, "adpcm destination size matches msadp32.acm");
+
+        std::vector<uint8_t> ref_dst(ref_dst_size + 64, 0xCC), got_dst(ref_dst_size + 64, 0xCC);
+        ACMSTREAMHEADER hdr{};
+        hdr.cbStruct = sizeof(hdr);
+        hdr.pbSrc = src.data();
+        hdr.cbSrcLength = src_len;
+        hdr.pbDst = ref_dst.data();
+        hdr.cbDstLength = ref_dst_size;
+        check(acmStreamPrepareHeader(stream, &hdr, 0) == 0, "acmStreamPrepareHeader succeeds");
+        check(acmStreamConvert(stream, &hdr, ACM_STREAMCONVERTF_BLOCKALIGN) == 0, "acmStreamConvert succeeds");
+        acmStreamUnprepareHeader(stream, &hdr, 0);
+        acmStreamClose(stream, 0);
+
+        uint32_t src_used = 0, dst_used = 0;
+        check(adpcm_decode(fmt, src.data(), src_len, got_dst.data(), ref_dst_size, src_used, dst_used), "fast adpcm decode succeeds");
+        check(src_used == hdr.cbSrcLengthUsed, "fast adpcm consumes exact same source bytes as msadp32.acm");
+        check(dst_used == hdr.cbDstLengthUsed, "fast adpcm produces exact same output bytes as msadp32.acm");
+        check(dst_used == 0 || std::memcmp(ref_dst.data(), got_dst.data(), dst_used) == 0, "fast adpcm output is bit-for-bit identical to msadp32.acm");
+    };
+    test_one(2, 256, 44100, 12, 0, 101);
+    test_one(2, 256, 44100, 5, 100, 202);
+    test_one(1, 256, 44100, 10, 0, 303);
+    test_one(1, 512, 22050, 6, 73, 404);
+    test_one(2, 1024, 48000, 4, 0, 505);
+    test_one(1, 256, 44100, 2, 0, 606, 0x88);
+    test_one(2, 512, 44100, 2, 0, 707, 0x77);
+}
+
+static void test_atlas_pack() {
+    auto verify_run = [&](int tex_w, int tex_h, int count, uint32_t seed) {
+        std::vector<AtlasItem> items;
+        AtlasPacker packer;
+        uint32_t rng = seed;
+        auto next = [&] {
+            rng = rng * 1664525u + 1013904223u;
+            return rng;
+        };
+        bool all_same = true;
+        for (int i = 0; i < count; i++) {
+            int w = 4 + int((next() >> 16) % 44);
+            int h = 8 + int((next() >> 16) % 36);
+            if (i % 40 == 0) w = 1 + int((next() >> 16) % 6);
+            if (i % 55 == 0) h = 1 + int((next() >> 16) % 6);
+            int rx = -1, ry = -1, gx = -1, gy = -1;
+            int rr = atlas_pack_ref(tex_w, tex_h, items.data(), int(items.size()), w, h, rx, ry);
+            int gr = packer.pack(tex_w, tex_h, items.data(), int(items.size()), w, h, gx, gy);
+            if (rr != gr || (rr == 0 && (rx != gx || ry != gy))) {
+                all_same = false;
+                break;
+            }
+            if (rr == 0) items.push_back({uint32_t(i + 1), rx, ry, w, h});
+        }
+        return all_same;
+    };
+    check(verify_run(1024, 1024, 900, 1), "fast atlas packer matches reference on 1024x1024 random glyphs");
+    check(verify_run(256, 128, 300, 2), "fast atlas packer matches reference when atlas fills completely");
+    check(verify_run(512, 256, 400, 3), "fast atlas packer matches reference with mixed tall and tiny glyphs");
+    {
+        std::vector<AtlasItem> items;
+        AtlasPacker packer;
+        int rx = 0, ry = 0, gx = 0, gy = 0;
+        check(packer.pack(64, 64, items.data(), 0, 10, 10, gx, gy) == 0 && gx == 0 && gy == 0, "empty atlas places first glyph at origin");
+        items.push_back({1, 0, 0, 10, 10});
+        check(packer.pack(64, 64, items.data(), 1, 10, 10, gx, gy) == 0 && gx == 11 && gy == 0, "second glyph goes right next to first");
+        int reb_before = packer.rebuilds();
+        items[0].tag = 99999;
+        items.push_back({2, 11, 0, 10, 10});
+        check(packer.pack(64, 64, items.data(), 2, 10, 10, gx, gy) == 0 && gx == 22 && gy == 0 && packer.rebuilds() == reb_before, "tag mutation and buffer reallocation do not trigger rebuild");
+        items.clear();
+        int rr = atlas_pack_ref(64, 64, items.data(), 0, 12, 12, rx, ry);
+        int gr = packer.pack(64, 64, items.data(), 0, 12, 12, gx, gy);
+        check(rr == gr && rx == gx && ry == gy, "atlas reset is detected cleanly");
+        items.push_back({1, 0, 0, 64, 10});
+        rr = atlas_pack_ref(64, 64, items.data(), 1, 10, 63, rx, ry);
+        gr = packer.pack(64, 64, items.data(), 1, 10, 63, gx, gy);
+        check(rr == gr && rr == 1, "oversized glyph fails just like the reference");
+    }
+}
+
+static void test_glyph_outline_single_call() {
+    HDC dc = CreateCompatibleDC(nullptr);
+    HFONT font = CreateFontA(-24, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, "Arial");
+    HGDIOBJ old = SelectObject(dc, font);
+    MAT2 id{{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+    bool all_ok = true;
+    for (UINT fmt : {UINT(GGO_METRICS), UINT(GGO_BITMAP), UINT(GGO_NATIVE), UINT(GGO_GRAY2_BITMAP), UINT(GGO_GRAY4_BITMAP), UINT(GGO_GRAY8_BITMAP), UINT(GGO_GRAY8_BITMAP | GGO_UNHINTED)}) {
+        for (UINT ch : {UINT(' '), UINT('A'), UINT('g'), UINT('8')}) {
+            GLYPHMETRICS gm_ref{};
+            DWORD needed = GetGlyphOutlineA(dc, ch, fmt, &gm_ref, 0, nullptr, &id);
+            for (DWORD sz : {DWORD(2), needed == GDI_ERROR ? DWORD(64) : needed + 16}) {
+                std::vector<uint8_t> buf(sz, 0);
+                GLYPHMETRICS probe{};
+                std::memset(&probe, 0xCD, sizeof(probe));
+                DWORD r = GetGlyphOutlineA(dc, ch, fmt, &probe, sz, buf.data(), &id);
+                bool old_uncached = (needed == GDI_ERROR || needed > sz);
+                DWORD old_stored = (!old_uncached && r != GDI_ERROR) ? needed : 0;
+
+                bool fast_uncached = false;
+                DWORD fast_stored = 0;
+                if (r == GDI_ERROR) {
+                    GLYPHMETRICS scratch{};
+                    DWORD n2 = GetGlyphOutlineA(dc, ch, fmt, &scratch, 0, nullptr, &id);
+                    fast_uncached = (n2 == GDI_ERROR || n2 > sz);
+                } else if (r > sz) {
+                    fast_uncached = true;
+                } else {
+                    fast_stored = r;
+                }
+                if (old_uncached != fast_uncached || old_stored != fast_stored) all_ok = false;
+                if (!fast_uncached && r != GDI_ERROR && r != needed) all_ok = false;
+            }
+        }
+    }
+    SelectObject(dc, old);
+    DeleteObject(font);
+    DeleteDC(dc);
+    check(all_ok, "single GetGlyphOutline call matches two-call cacheability and stored byte count across all formats");
 }
 
 int main() {
@@ -1373,6 +1865,7 @@ int main() {
     test_game_kind();
     test_refresh_judge();
     test_cadence_fit();
+    test_commit_decision();
     test_font_memo();
     test_boot_files();
     test_chart_cache();
@@ -1382,6 +1875,11 @@ int main() {
     test_sound_ids();
     test_outline_pass();
     test_frame_lock();
+    test_vblank_pacer();
+    test_present_sync();
+    test_adpcm();
+    test_atlas_pack();
+    test_glyph_outline_single_call();
     if (failures == 0) std::printf("units: all tests passed\n");
     return failures == 0 ? 0 : 1;
 }

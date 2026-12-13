@@ -14,6 +14,27 @@ static uint64_t key_of(const uint8_t *p) {
     return k;
 }
 
+std::vector<std::wstring> resolve_prefetch_paths(const std::wstring &root, const std::vector<std::string> &seed, bool &any_exists,
+                                                 bool (*exists)(const std::wstring &)) {
+    std::vector<std::wstring> paths;
+    paths.reserve(seed.size());
+    any_exists = false;
+    for (auto &n : seed) {
+        std::wstring w(n.begin(), n.end());
+        for (auto &c : w)
+            if (c == L'/') c = L'\\';
+        std::wstring full = root + w;
+        bool present = exists ? exists(full) : (GetFileAttributesW(full.c_str()) != INVALID_FILE_ATTRIBUTES);
+        if (present) {
+            paths.push_back(std::move(full));
+            any_exists = true;
+        } else {
+            paths.emplace_back();
+        }
+    }
+    return paths;
+}
+
 LzPrefetch::LzPrefetch(int workers, uint64_t budget) : workers_(workers), budget_(budget) {}
 
 LzPrefetch::~LzPrefetch() { stop(); }

@@ -28,6 +28,7 @@ using OpenFn = int(__cdecl *)(const char *path, uint16_t mode, int flags);
 using ReadFn = size_t(__cdecl *)(int file, uint8_t *data, uint32_t size);
 using CloseFn = void(__cdecl *)(int file);
 using MemsizeLongFn = int(__cdecl *)(void *reader, int file, DWORD *a, DWORD *b, DWORD *c);
+using PropReaderFn = int(__cdecl *)(int file, void *dst, size_t count);
 
 struct AvsStat {
     uint64_t atime, mtime, ctime;
@@ -90,6 +91,71 @@ static std::wstring cache_file(const std::string &path) {
     return dir + name;
 }
 
+struct StreamHash {
+    uint64_t hash = 0xCBF29CE484222325ull;
+    uint32_t size = 0;
+    uint8_t tail[8]{};
+    size_t tail_len = 0;
+
+    void update(const uint8_t *p, size_t n) {
+        size += uint32_t(n);
+        if (tail_len > 0) {
+            size_t take = std::min(8 - tail_len, n);
+            std::memcpy(tail + tail_len, p, take);
+            tail_len += take;
+            p += take;
+            n -= take;
+            if (tail_len == 8) {
+                uint64_t w;
+                std::memcpy(&w, tail, 8);
+                hash = (hash ^ w) * 0x100000001B3ull;
+                hash ^= hash >> 29;
+                tail_len = 0;
+            }
+        }
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            uint64_t w;
+            std::memcpy(&w, p + i, 8);
+            hash = (hash ^ w) * 0x100000001B3ull;
+            hash ^= hash >> 29;
+        }
+        if (i < n) {
+            tail_len = n - i;
+            std::memcpy(tail, p + i, tail_len);
+        }
+    }
+
+    uint64_t finish() {
+        uint64_t h = hash;
+        for (size_t i = 0; i < tail_len; i++) h = (h ^ tail[i]) * 0x100000001B3ull;
+        return h;
+    }
+};
+
+struct HashReaderState {
+    PropReaderFn real = nullptr;
+    StreamHash sh;
+};
+
+static thread_local HashReaderState hash_state;
+
+static int __cdecl hashing_reader(int file, void *dst, size_t count) {
+    int n = hash_state.real(file, dst, count);
+    if (n > 0 && dst) hash_state.sh.update(static_cast<const uint8_t *>(dst), size_t(n));
+    return n;
+}
+
+static void hash_fd(int file, uint64_t &hash, uint32_t &size) {
+    StreamHash sh;
+    std::vector<uint8_t> chunk(1 << 20);
+    for (size_t n; (n = fs_read(file, chunk.data(), uint32_t(chunk.size()))) > 0 && n <= chunk.size();) {
+        sh.update(chunk.data(), n);
+    }
+    hash = sh.finish();
+    size = sh.size;
+}
+
 static bool content_key(const std::string &path, uint64_t &hash, uint32_t &size) {
     {
         std::lock_guard<std::mutex> g(lock);
@@ -104,17 +170,7 @@ static bool content_key(const std::string &path, uint64_t &hash, uint32_t &size)
     hash = 0xCBF29CE484222325ull;
     size = 0;
     if (file > 0) {
-        std::vector<uint8_t> chunk(1 << 20);
-        for (size_t n; (n = fs_read(file, chunk.data(), uint32_t(chunk.size()))) > 0 && n <= chunk.size();) {
-            for (size_t i = 0; i + 8 <= n; i += 8) {
-                uint64_t w;
-                std::memcpy(&w, &chunk[i], 8);
-                hash = (hash ^ w) * 0x100000001B3ull;
-                hash ^= hash >> 29;
-            }
-            for (size_t i = n & ~size_t(7); i < n; i++) hash = (hash ^ chunk[i]) * 0x100000001B3ull;
-            size += uint32_t(n);
-        }
+        hash_fd(file, hash, size);
         fs_close(file);
     }
     std::lock_guard<std::mutex> g(lock);
@@ -127,6 +183,16 @@ static bool cacheable(const char *path, AvsStat &st) {
     std::memset(&st, 0, sizeof(st));
     if (std::strncmp(path, "/data/sound/automa/", 19) == 0) return lstat(path, &st) >= 0 && st.filesize >= 64 * 1024;
     if (std::strncmp(path, "/data/others/", 13) != 0 || !fs_open) return false;
+    {
+        std::lock_guard<std::mutex> g(lock);
+        auto it = content_keys.find(path);
+        if (it != content_keys.end()) {
+            if (it->second.second < (1u << 20)) return false;
+            st.filesize = it->second.second;
+            st.mtime = it->second.first;
+            return true;
+        }
+    }
     if (lstat(path, &st) < 0 || st.filesize < (1u << 20)) return false;
     uint64_t hash;
     uint32_t size;
@@ -168,35 +234,93 @@ static void __cdecl close_hook(int file) {
 
 static int __cdecl memsize_hook(void *reader, int file, DWORD *a, DWORD *b, DWORD *c) {
     std::string path;
+    bool have_key = false;
+    uint64_t hash = 0;
+    uint32_t size = 0;
     {
         std::lock_guard<std::mutex> g(lock);
         auto it = handle_paths.find(file);
-        if (it != handle_paths.end()) path = it->second;
+        if (it != handle_paths.end()) {
+            path = it->second;
+            auto kit = content_keys.find(path);
+            if (kit != content_keys.end()) {
+                have_key = true;
+                hash = kit->second.first;
+                size = kit->second.second;
+            }
+        }
     }
-    AvsStat st;
-    if (path.empty() || !cacheable(path.c_str(), st)) return memsize_orig(reader, file, a, b, c);
+    if (path.empty()) return memsize_orig(reader, file, a, b, c);
     uint32_t present = (a ? 1 : 0) | (b ? 2 : 0) | (c ? 4 : 0);
     SizeRecord rec{};
+    bool have_rec = false;
     HANDLE f = CreateFileW(size_file(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    bool hit = false;
     if (f != INVALID_HANDLE_VALUE) {
         DWORD got = 0;
-        hit = ReadFile(f, &rec, sizeof(rec), &got, nullptr) && got == sizeof(rec) && rec.magic == magic && rec.filesize == st.filesize &&
-              rec.mtime == st.mtime && rec.present == present;
+        have_rec = ReadFile(f, &rec, sizeof(rec), &got, nullptr) && got == sizeof(rec) && rec.magic == magic && rec.present == present;
         CloseHandle(f);
     }
-    if (hit && !verify_all) {
-        if (a) *a = rec.a;
-        if (b) *b = rec.b;
-        if (c) *c = rec.c;
-        return rec.result;
+    if (!verify_all && have_rec) {
+        bool consumed = false;
+        if (!have_key && fs_read) {
+            hash_fd(file, hash, size);
+            consumed = true;
+            have_key = true;
+            std::lock_guard<std::mutex> g(lock);
+            content_keys[path] = {hash, size};
+        }
+        if (have_key && size >= (1u << 20) && rec.filesize == size && rec.mtime == hash) {
+            if (a) *a = rec.a;
+            if (b) *b = rec.b;
+            if (c) *c = rec.c;
+            return rec.result;
+        }
+        if (consumed) {
+            int f2 = fs_open ? fs_open(path.c_str(), 1, 0x1A4) : -1;
+            if (f2 > 0) {
+                if (size >= (1u << 20)) splash_caching("game data");
+                int r = memsize_orig(reader, f2, a, b, c);
+                fs_close(f2);
+                if (size >= (1u << 20)) {
+                    SizeRecord now{magic, size, hash, r, present, a ? *a : 0, b ? *b : 0, c ? *c : 0};
+                    HANDLE w = CreateFileW(size_file(path).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+                    if (w != INVALID_HANDLE_VALUE) {
+                        DWORD put = 0;
+                        WriteFile(w, &now, sizeof(now), &put, nullptr);
+                        CloseHandle(w);
+                    }
+                }
+                return r;
+            }
+        }
+        return memsize_orig(reader, file, a, b, c);
     }
-    if (!hit) splash_caching("game data");
-    int r = memsize_orig(reader, file, a, b, c);
-    SizeRecord now{magic, st.filesize, st.mtime, r, present, a ? *a : 0, b ? *b : 0, c ? *c : 0};
-    if (hit) {
-        bool same = std::memcmp(&now, &rec, sizeof(rec)) == 0;
-        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "verify size %s: %s", path.c_str(), same ? "identical" : "DIFFERENT");
+    if (!have_rec) splash_caching("game data");
+    hash_state.real = reinterpret_cast<PropReaderFn>(reader);
+    hash_state.sh = StreamHash{};
+    int r = reader ? memsize_orig(reinterpret_cast<void *>(hashing_reader), file, a, b, c) : memsize_orig(reader, file, a, b, c);
+    if (reader && hash_state.sh.size > 0) {
+        hash = hash_state.sh.finish();
+        size = hash_state.sh.size;
+        have_key = true;
+        std::lock_guard<std::mutex> g(lock);
+        content_keys[path] = {hash, size};
+    }
+    if (!have_key || size < (1u << 20)) return r;
+    SizeRecord now{};
+    now.magic = magic;
+    now.filesize = size;
+    now.mtime = hash;
+    now.result = r;
+    now.present = present;
+    now.a = a ? *a : 0;
+    now.b = b ? *b : 0;
+    now.c = c ? *c : 0;
+    if (have_rec && verify_all) {
+        bool same = rec.filesize == now.filesize && rec.mtime == now.mtime && rec.result == now.result &&
+                    rec.present == now.present && rec.a == now.a && rec.b == now.b && rec.c == now.c;
+        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "verify size %s: %s (sz=%u/%u res=%d/%d)", path.c_str(), same ? "identical" : "DIFFERENT",
+               now.filesize, rec.filesize, now.result, rec.result);
         return r;
     }
     HANDLE w = CreateFileW(size_file(path).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);

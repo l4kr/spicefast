@@ -37,7 +37,6 @@ static const std::map<std::string, std::set<uintptr_t>> iidx_want = {
     {"scene NETWORK_CONFIRM", {0x888450}},
     {"scene PACKAGE_DOWNLOAD", {0x8884b0}},
     {"scene LOGO", {0x8882b0}},
-    {"scene KONAMISTYLE", {0x888270}},
     {"scene TITLE", {0x889730}},
     {"scene CM", {0x887b30}},
     {"scene CM_MV", {0x887af0}},
@@ -50,6 +49,8 @@ static const std::map<std::string, std::set<uintptr_t>> iidx_want = {
     {"device check pauses", {0x85aa56, 0x85aae5, 0x85abce}},
     {"backup data pause", {0x85a17f}},
     {"outline passes", {0x33267a}},
+    {"fast glyph atlas packer", {0x333670}},
+    {"ifs load order", {0x33af10}},
     {"chart stats cache", {0x86cef6}},
     {"font uploads", {0x332ca4, 0x856ad1, 0x857ec0, 0x857ed1, 0x86ccf6}},
     {"monitor check frame rate", {0x85eb20}},
@@ -57,7 +58,7 @@ static const std::map<std::string, std::set<uintptr_t>> iidx_want = {
     {"card reader", {0x8f40}},
     {"card reader sync", {0x9320, 0x13240}},
     {"iat libaio.dll", {0x14178, 0x14180}},
-    {"iat bm2dx.dll", {0xb97030, 0xb97048, 0xb970c0, 0xb970d8, 0xb97128, 0xb97258, 0xb97370}},
+    {"iat bm2dx.dll", {0xb97030, 0xb97048, 0xb970c0, 0xb970d8, 0xb97128, 0xb97258, 0xb97370, 0xb97830, 0xb97838, 0xb97840, 0xb97848, 0xb97850, 0xb97858, 0xb97860}},
     {"iat avs2-core.dll", {0xaa218, 0xaa338}},
     {"lz create", {0x64750}},
     {"lz operate", {0x648c0}},
@@ -161,6 +162,7 @@ int main(int argc, char **argv) {
         {"loader idle wait", {0x65AFA0}},
         {"boot end", {0x5A3550}},
         {"load poll wait", {0x660207}},
+        {"load pump wait", {0x660B21, 0x660C51, 0x660D81, 0x660EB1, 0x6611BF, 0x661576}},
         {"display settle", {0x3F7D41}},
         {"sound bank", {0x64AF50}},
         {"sound decode", {0x6AA7C0}},
@@ -174,7 +176,7 @@ int main(int argc, char **argv) {
         std::snprintf(msg, sizeof(msg), "%s lands on the expected instruction(s)", w.first.c_str());
         check(got[w.first] == w.second, msg);
     }
-    check(got["iat"].size() == 8, "all eight import slots found");
+    check(got["iat"].size() == 15, "all fifteen import slots found");
     {
         Module avs = load_module(L"avs2-core.dll");
         void **slot = nullptr;

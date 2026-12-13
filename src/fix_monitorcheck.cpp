@@ -2,6 +2,7 @@
 #include <dxgi.h>
 #include <d3d9.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -11,6 +12,7 @@
 #include "fixes.h"
 #include "refresh_judge.h"
 #include "scan.h"
+#include "splash_d3d.h"
 #include "spicesdk.h"
 
 static const uint8_t *rip_target(const uint8_t *insn) {
@@ -135,27 +137,59 @@ std::wstring monitor_of(IDirect3DDevice9 *dev) {
     HMONITOR adapter = d3d->GetAdapterMonitor(cp.AdapterOrdinal);
     d3d->Release();
     HWND window = cp.hFocusWindow;
+    bool windowed = false;
     IDirect3DSwapChain9 *chain = nullptr;
     if (SUCCEEDED(dev->GetSwapChain(0, &chain)) && chain) {
         D3DPRESENT_PARAMETERS pp{};
-        if (SUCCEEDED(chain->GetPresentParameters(&pp)) && pp.hDeviceWindow) window = pp.hDeviceWindow;
+        if (SUCCEEDED(chain->GetPresentParameters(&pp))) {
+            if (pp.hDeviceWindow) window = pp.hDeviceWindow;
+            windowed = pp.Windowed != FALSE;
+        }
         chain->Release();
     }
+    HMONITOR mon = windowed && window ? MonitorFromWindow(window, MONITOR_DEFAULTTONULL) : adapter;
+    if (!mon) mon = adapter;
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
-    if (!adapter || !window || MonitorFromWindow(window, MONITOR_DEFAULTTONULL) != adapter || !GetMonitorInfoW(adapter, &mi)) return L"";
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return L"";
     return mi.szDevice;
 }
 
-void note_monitor() {
-    auto dev = static_cast<IDirect3DDevice9 *>(*device_slot);
-    if (!dev || (dev == seen_device && until_recheck-- > 0)) return;
+struct Vblanks {
+    SRWLOCK lock = SRWLOCK_INIT;
+    CONDITION_VARIABLE cv = CONDITION_VARIABLE_INIT;
+    CadenceFit fit;
+    Display display;
+    uint64_t seq = 0;
+    double last_vb = 0.0;
+    volatile LONG stop = 0;
+    volatile LONG keep_alive = 0;
+    volatile LONG wake_check = 0;
+};
+
+Vblanks vblanks;
+volatile LONG monitor_done = 0;
+
+void note_device(IDirect3DDevice9 *dev) {
+    if (!dev) return;
     seen_device = dev;
-    until_recheck = 120;
+    until_recheck = judged_scene ? 120 : 5;
     std::wstring name = monitor_of(dev);
+    if (name.empty()) return;
+    bool changed = false;
     AcquireSRWLockExclusive(&monitor_lock);
-    game_monitor = name;
+    if (game_monitor != name) {
+        game_monitor = name;
+        changed = true;
+    }
     ReleaseSRWLockExclusive(&monitor_lock);
+    if (changed) InterlockedExchange(&vblanks.wake_check, 1);
+}
+
+void note_monitor() {
+    auto dev = device_slot ? static_cast<IDirect3DDevice9 *>(*device_slot) : nullptr;
+    if (!dev || (dev == seen_device && until_recheck-- > 0)) return;
+    note_device(dev);
 }
 
 Display display_of_game() {
@@ -192,15 +226,19 @@ Display display_of_game() {
     return d;
 }
 
-double now_seconds() {
-    static LARGE_INTEGER freq = [] {
+double qpc_freq_hz() {
+    static double freq = [] {
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
-        return f;
+        return double(f.QuadPart);
     }();
+    return freq;
+}
+
+double now_seconds() {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
-    return double(t.QuadPart) / double(freq.QuadPart);
+    return double(t.QuadPart) / qpc_freq_hz();
 }
 
 IDXGIOutput *output_named(const std::wstring &device) {
@@ -223,29 +261,24 @@ IDXGIOutput *output_named(const std::wstring &device) {
     return found;
 }
 
-struct Vblanks {
-    SRWLOCK lock = SRWLOCK_INIT;
-    CadenceFit fit;
-    Display display;
-    volatile LONG stop = 0;
-};
-
-Vblanks vblanks;
-
 void publish(const Display &display) {
     AcquireSRWLockExclusive(&vblanks.lock);
     vblanks.fit = CadenceFit();
     vblanks.display = display;
+    vblanks.last_vb = 0.0;
     ReleaseSRWLockExclusive(&vblanks.lock);
 }
 
 DWORD WINAPI time_vblanks(void *) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     IDXGIOutput *out = nullptr;
     Display seen;
     int until_check = 0;
+    int spin_count = 0;
+    double prev_vb = 0.0;
     double started = now_seconds();
-    while (!vblanks.stop && now_seconds() - started < 180) {
-        if (until_check-- <= 0) {
+    while (!vblanks.stop && (vblanks.keep_alive || now_seconds() - started < 180)) {
+        if (InterlockedExchange(&vblanks.wake_check, 0) || until_check-- <= 0) {
             until_check = 60;
             Display now = display_of_game();
             if (!out || now.device != seen.device || now.mode != seen.mode) {
@@ -253,6 +286,8 @@ DWORD WINAPI time_vblanks(void *) {
                 out = now.device.empty() ? nullptr : output_named(now.device);
                 seen = out ? now : Display();
                 publish(seen);
+                spin_count = 0;
+                prev_vb = 0.0;
             }
         }
         if (!out || FAILED(out->WaitForVBlank())) {
@@ -260,32 +295,156 @@ DWORD WINAPI time_vblanks(void *) {
             out = nullptr;
             seen = Display();
             publish(seen);
-            Sleep(100);
+            spin_count = 0;
+            prev_vb = 0.0;
+            for (int i = 0; i < 10 && !vblanks.stop && !vblanks.wake_check; i++) Sleep(10);
             until_check = 0;
             continue;
         }
         double t = now_seconds();
+        if (prev_vb > 0.0 && t - prev_vb < 0.0005) {
+            if (++spin_count >= 4) {
+                out->Release();
+                out = nullptr;
+                seen = Display();
+                publish(seen);
+                spin_count = 0;
+                prev_vb = 0.0;
+                for (int i = 0; i < 50 && !vblanks.stop && !vblanks.wake_check; i++) Sleep(10);
+                until_check = 0;
+            }
+            continue;
+        }
+        spin_count = 0;
+        prev_vb = t;
         AcquireSRWLockExclusive(&vblanks.lock);
         vblanks.fit.feed(t);
+        vblanks.seq++;
+        vblanks.last_vb = t;
         ReleaseSRWLockExclusive(&vblanks.lock);
+        WakeAllConditionVariable(&vblanks.cv);
     }
     if (out) out->Release();
     return 0;
 }
 
 Display judged;
+PresentSync present_sync;
+VBlankPacer pacer;
+uint64_t last_present_seq = 0;
+uint64_t seen_present_seq = 0;
+double last_present_exit = 0.0;
+bool last_present_synced = false;
+int last_present_kind = 0;
 
-bool vblank_reading(double &hz, double &span, int &missed) {
+bool vblank_for_pacer(double target_hz, double &hz, uint64_t &seq) {
+    if (target_hz <= 0 || vblanks.stop) return false;
+    double now = now_seconds();
     AcquireSRWLockShared(&vblanks.lock);
-    bool ok = vblank_rate(vblanks.fit, hz) && vblanks.display.device == judged.device && vblanks.display.mode == judged.mode && vblank_matches(hz, judged.signal);
-    span = vblanks.fit.span();
+    seq = vblanks.seq;
+    double fit_hz = vblanks.fit.hz();
+    double sig = vblanks.display.signal;
+    bool fresh = vblanks.last_vb > 0.0 && now - vblanks.last_vb <= 0.15;
+    bool ok = fresh && fit_hz > 0 && vblanks.fit.span() >= 0.3 && vblank_matches(fit_hz, sig) && std::fabs(fit_hz - target_hz) <= 1.0;
+    if (ok) hz = fit_hz;
+    ReleaseSRWLockShared(&vblanks.lock);
+    return ok;
+}
+
+void on_device_created(IDirect3DDevice9 *dev) {
+    note_device(dev);
+}
+
+int present_recheck = 0;
+
+void on_present(IDirect3DDevice9 *dev, IDirect3DSwapChain9 *chain, double enter_s, double exit_s, HRESULT hr) {
+    if (vblanks.stop) return;
+    if (dev && (++present_recheck >= (judged_scene ? 120 : 5))) {
+        present_recheck = 0;
+        note_device(dev);
+    }
+    if (FAILED(hr) || hr == S_PRESENT_OCCLUDED) {
+        present_sync.reset();
+        last_present_synced = false;
+        last_present_kind = 0;
+        return;
+    }
+    double target_hz = (config_of && average_setting) ? double(average_setting(config_of())) : 0.0;
+    double vb_hz = 0.0;
+    uint64_t vb_seq = 0;
+    bool matches = accepted(target_hz) && vblank_for_pacer(target_hz, vb_hz, vb_seq);
+    bool hw_synced = false;
+    if (!monitor_done) {
+        PresentSample ps_sample{};
+        if (chain && matches) {
+            IDirect3DSwapChain9Ex *chain_ex = nullptr;
+            if (SUCCEEDED(chain->QueryInterface(__uuidof(IDirect3DSwapChain9Ex), reinterpret_cast<void **>(&chain_ex))) && chain_ex) {
+                D3DPRESENTSTATS st{};
+                if (SUCCEEDED(chain_ex->GetPresentStats(&st)) && st.PresentCount > 0 && st.SyncQPCTime.QuadPart > 0) {
+                    ps_sample.valid = true;
+                    ps_sample.present_count = st.PresentCount;
+                    ps_sample.present_refresh = st.PresentRefreshCount;
+                    ps_sample.sync_refresh = st.SyncRefreshCount;
+                    ps_sample.sync_qpc_s = double(st.SyncQPCTime.QuadPart) / qpc_freq_hz();
+                }
+                chain_ex->Release();
+            }
+        }
+        hw_synced = present_sync.feed(enter_s, exit_s, ps_sample, vb_hz);
+    }
+    bool was_active = pacer.active();
+    pacer.observe_present(enter_s, exit_s, vb_seq, vb_hz, matches);
+    if (!was_active && pacer.active()) {
+        InterlockedExchange(&vblanks.keep_alive, 1);
+        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: game was not syncing to display vblanks (%.1f fps on %.6f Hz display), pacing frames to vblank", pacer.unsynced_fps(), vb_hz);
+    } else if (was_active && !pacer.active()) {
+        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: vblank pacing disengaged");
+    }
+    bool pacer_synced = false;
+    if (pacer.should_wait(vb_seq, matches)) {
+        double deadline = now_seconds() + 0.020;
+        AcquireSRWLockExclusive(&vblanks.lock);
+        uint64_t waited_seq = vblanks.seq;
+        while (waited_seq == vb_seq && !vblanks.stop) {
+            double left = deadline - now_seconds();
+            if (left <= 0.0) break;
+            DWORD wait_ms = std::max<DWORD>(1, DWORD(left * 1000.0 + 0.5));
+            SleepConditionVariableSRW(&vblanks.cv, &vblanks.lock, wait_ms, 0);
+            waited_seq = vblanks.seq;
+        }
+        ReleaseSRWLockExclusive(&vblanks.lock);
+        if (waited_seq != vb_seq) {
+            pacer_synced = pacer.note_paced(waited_seq);
+            exit_s = now_seconds();
+        }
+    } else if (pacer.active() && matches) {
+        pacer_synced = pacer.note_paced(vb_seq);
+    }
+    last_present_seq++;
+    last_present_exit = exit_s;
+    last_present_synced = hw_synced || pacer_synced;
+    last_present_kind = pacer_synced ? 2 : (hw_synced ? 1 : 0);
+}
+
+bool vblank_reading(double &hz, double &origin, double &span, double &hz_err, int &missed) {
+    double now = now_seconds();
+    AcquireSRWLockShared(&vblanks.lock);
+    bool fresh = vblanks.last_vb > 0.0 && now - vblanks.last_vb <= 0.15;
+    VBlankEstimate est{};
+    bool rated = vblank_estimate(vblanks.fit, est);
+    hz = est.hz;
+    origin = est.origin;
+    span = rated ? est.span : vblanks.fit.span();
+    hz_err = rated ? est.hz_error : vblanks.fit.hz_error();
+    bool ok = fresh && rated && vblanks.display.device == judged.device &&
+              vblanks.display.mode == judged.mode && vblank_matches(hz, judged.signal);
     missed = vblanks.fit.dropped();
     ReleaseSRWLockShared(&vblanks.lock);
     return ok;
 }
 
 void show_progress(uint8_t *self, RefreshJudge::State state, int32_t frame, int32_t end) {
-    bool quick = state != RefreshJudge::Stock && judge->target() > 0;
+    bool quick = judge->target() > 0 && early_commit_open(rounds_logged, frame, end, before_averaging(self)) && (state != RefreshJudge::Stock || pacer.active());
     double live = *reinterpret_cast<double *>(self + off_sample);
     if (!(live > 1.0 && live < 1000.0)) live = judge->measured();
     double within = end > 0 ? std::clamp(double(frame) / end, 0.0, 1.0) : 0.0;
@@ -294,19 +453,28 @@ void show_progress(uint8_t *self, RefreshJudge::State state, int32_t frame, int3
         int32_t round = std::clamp(*reinterpret_cast<int32_t *>(self + off_round), 0, round_limit - 1);
         done = (round + within) / round_limit;
     }
-    double hz = 0, span = 0;
+    double hz = 0, origin = 0, span = 0, hz_err = 0;
     int missed = 0;
-    if (quick && !vblank_reading(hz, span, missed)) hz = 0;
+    if (quick && !vblank_reading(hz, origin, span, hz_err, missed)) hz = 0;
     splash_monitor(quick ? hz : live, done, !quick);
 }
+
+static bool error_shown = false;
+static double scene_started_at = 0.0;
+static bool verify_logged = false;
+static int display_recheck = 0;
 
 uint64_t __fastcall scene(uint8_t *self, uint64_t a, uint64_t b, uint64_t c) {
     if (self != judged_scene) {
         judged_scene = self;
         delete judge;
+        if (device_slot && *device_slot) note_device(static_cast<IDirect3DDevice9 *>(*device_slot));
         judged = display_of_game();
         judge = new RefreshJudge(accepted(judged.signal) ? judged.signal : 0.0);
         frames.clear();
+        scene_started_at = now_seconds();
+        verify_logged = false;
+        display_recheck = 30;
         HWND focus = nullptr;
         if (auto dev = device_slot ? static_cast<IDirect3DDevice9 *>(*device_slot) : nullptr) {
             D3DDEVICE_CREATION_PARAMETERS cp{};
@@ -314,39 +482,77 @@ uint64_t __fastcall scene(uint8_t *self, uint64_t a, uint64_t b, uint64_t c) {
         }
         fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: display signal %.6f Hz%s%s, game window %s", judged.signal, accepted(judged.signal) ? "" : ", outside the range the game accepts, measuring as usual",
                verify ? ", verifying against the game's own measurement" : "", focus && GetForegroundWindow() == focus ? "in front" : "not in front");
+    } else if (display_recheck-- <= 0 && rounds_logged == 0) {
+        display_recheck = 30;
+        Display now = display_of_game();
+        if (!now.device.empty() && (now.device != judged.device || now.mode != judged.mode)) {
+            judged = now;
+            delete judge;
+            judge = new RefreshJudge(accepted(judged.signal) ? judged.signal : 0.0);
+            frames.clear();
+            fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: display signal updated to %.6f Hz", judged.signal);
+        }
+    }
+    if (*reinterpret_cast<int32_t *>(self + off_frame) >= *reinterpret_cast<int32_t *>(self + off_end) + 30 && !error_shown) {
+        error_shown = true;
+        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: the game stayed on the check after its last round, showing its own error screen");
+        splash_abort();
     }
     auto before = judge->state();
     auto state = judge->feed(now_seconds());
-    if (state != before && state == RefreshJudge::Stock && judge->target() > 0) {
+    if (state != before && state == RefreshJudge::Stock && judge->target() > 0 && !pacer.active()) {
         fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: game draws at %.4f fps, not at the display's %.6f Hz, measuring as usual", judge->measured(), judge->target());
     }
     auto *frame = reinterpret_cast<int32_t *>(self + off_frame);
     int32_t end = *reinterpret_cast<int32_t *>(self + off_end);
     show_progress(self, state, *frame, end);
-    double hz = 0, span = 0, frame_hz = 0, frame_span = 0;
+    double hz = 0, origin = 0, span = 0, hz_err = 0, frame_hz = 0, frame_span = 0, restarted = -1;
     int missed = 0;
-    bool ready = state == RefreshJudge::Exact && *frame + 1 < end && before_averaging(self) && vblank_reading(hz, span, missed) && accepted(hz) &&
-                 frames.locked(hz, frame_hz, frame_span);
-    if (ready && !verify) {
+    bool open = early_commit_open(rounds_logged, *frame, end, before_averaging(self));
+    bool vb_ok = open && vblank_reading(hz, origin, span, hz_err, missed) && accepted(hz);
+    bool fast_lock = vb_ok && frames.locked_sync(hz, origin, frame_hz, frame_span, &restarted);
+    bool slow_lock = !fast_lock && vb_ok && frames.locked(hz, frame_hz, frame_span, &restarted);
+    bool ready = fast_lock || slow_lock;
+    const char *lock_path = fast_lock ? (last_present_kind == 2 ? "paced" : "hardware") : "frames";
+    auto validate_display = [](void *) -> bool {
         Display now = display_of_game();
-        auto dev = static_cast<IDirect3DDevice9 *>(*device_slot);
-        ready = now.device == judged.device && now.mode == judged.mode && dev && monitor_of(dev) == judged.device;
+        auto dev = device_slot ? static_cast<IDirect3DDevice9 *>(*device_slot) : nullptr;
+        return now.device == judged.device && now.mode == judged.mode && dev && monitor_of(dev) == judged.device;
+    };
+    CommitAction action = decide_commit(ready, verify, verify_logged, validate_display, nullptr);
+    if (action == CommitAction::VerifyLog) {
+        verify_logged = true;
+        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: verify would commit %.6f Hz after %.2f s (%s, frames %.6f Hz over %.2f s, vblanks %.6f +/- %.6f Hz over %.1f s)",
+               hz, now_seconds() - scene_started_at, lock_path, frame_hz, frame_span, hz, hz_err, span);
     }
-    if (!ready || verify) {
+    if (action != CommitAction::Commit) {
         bool deciding = *frame + 1 >= end;
+        double pre_measured = deciding ? *reinterpret_cast<double *>(self + off_sample) : 0.0;
+        bool settled_early = false;
+        if (deciding && !verify && rounds_logged == 0 && accepted(pre_measured)) {
+            double r_hz = 0, r_span = 0;
+            if (frames.steady_round(pre_measured, r_hz, r_span)) {
+                widen_window();
+                settled_early = true;
+                fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: round 1 steady (%.6f Hz over %.1f s), settling without retries", r_hz, r_span);
+            }
+        }
         uint64_t r = orig_scene(self, a, b, c);
         if (deciding && InterlockedIncrement(&rounds_logged) <= 4) {
-            if (!verify) InterlockedExchange(&vblanks.stop, 1);
-            double measured = *reinterpret_cast<double *>(self + off_sample);
-            bool valid = vblank_reading(hz, span, missed);
-            if (valid)
-            {
-                bool lock = frames.locked(hz, frame_hz, frame_span);
-                fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: game measured %.9g Hz (drawing at %.4f fps); vblanks over %.1f s say %.6f Hz (%+.1f ppm, %d missed); game frames over %.1f s say %.6f Hz%s",
-                       measured, judge->measured(), span, hz, (measured / hz - 1) * 1e6, missed, frame_span, frame_hz, lock ? ", one per refresh" : "");
+            if (!verify && (settled_early || rounds_logged >= 4)) {
+                InterlockedExchange(&monitor_done, 1);
+                if (!vblanks.keep_alive) InterlockedExchange(&vblanks.stop, 1);
             }
-            else
+            double post_measured = *reinterpret_cast<double *>(self + off_sample);
+            double measured = (pre_measured > 1.0 && pre_measured < 1000.0) ? pre_measured : post_measured;
+            bool valid = vblank_reading(hz, origin, span, hz_err, missed);
+            if (valid) {
+                bool lock = frames.locked(hz, frame_hz, frame_span);
+                fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: game measured %.9g Hz (drawing at %.4f fps); vblanks over %.1f s say %.6f +/- %.6f Hz (%+.1f ppm, %d missed); game frames over %.1f s say %.6f Hz%s",
+                       measured, judge->measured(), span, hz, hz_err, (measured / hz - 1) * 1e6, missed, frame_span, frame_hz, lock ? ", one per refresh" : "");
+            } else {
                 fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: game measured %.9g Hz (drawing at %.4f fps); no vblank timing was available", measured, judge->measured());
+            }
         }
         return r;
     }
@@ -356,18 +562,20 @@ uint64_t __fastcall scene(uint8_t *self, uint64_t a, uint64_t b, uint64_t c) {
     forcing = true;
     uint64_t r = orig_scene(self, a, b, c);
     forcing = false;
-    InterlockedExchange(&vblanks.stop, 1);
-    double restarted = -1;
-    frames.locked(hz, frame_hz, frame_span, &restarted);
+    InterlockedExchange(&monitor_done, 1);
+    if (!vblanks.keep_alive) InterlockedExchange(&vblanks.stop, 1);
     char why[64] = "";
     if (restarted >= 0) std::snprintf(why, sizeof(why), ", restarted %.2f s in,", restarted);
-    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: game frames over %.1f s%s say %.6f Hz; vblanks over %.1f s say %.6f Hz (%d missed); game stored %.9g Hz", frame_span, why, frame_hz, span,
-           hz, missed, *reinterpret_cast<float *>(config_of() + off_committed));
+    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: committed in %.2f s (%s); game frames over %.2f s%s say %.6f Hz; vblanks over %.1f s say %.6f +/- %.6f Hz (%d missed); game stored %.9g Hz",
+           now_seconds() - scene_started_at, lock_path, frame_span, why, frame_hz, span, hz, hz_err, missed, *reinterpret_cast<float *>(config_of() + off_committed));
     return r;
 }
 
 void __fastcall tick(void *timer) {
-    frames.feed(now_seconds());
+    double t = now_seconds();
+    bool synced = (last_present_seq == seen_present_seq + 1) && last_present_synced && t >= last_present_exit && (t - last_present_exit) <= 0.005;
+    seen_present_seq = last_present_seq;
+    frames.feed_sync(t, synced);
     note_monitor();
     orig_tick(timer);
 }
@@ -452,6 +660,10 @@ bool apply_rate(const Module &game) {
         return false;
     verify = GetFileAttributesW((cache_dir() + L"verify-monitor").c_str()) != INVALID_FILE_ATTRIBUTES;
     if (g_dry_run) return true;
+    PresentObserver obs{};
+    obs.on_device = on_device_created;
+    obs.on_present = on_present;
+    splash_d3d_set_observer(obs);
     HANDLE thread = CreateThread(nullptr, 0, time_vblanks, nullptr, 0, nullptr);
     if (thread) CloseHandle(thread);
     return true;

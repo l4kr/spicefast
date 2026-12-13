@@ -134,3 +134,70 @@ bool ifs_image(const std::wstring &path, const std::string &image, std::vector<u
     IfsArchive a;
     return ifs_open(path, a) && ifs_get(a, image, bgra, width, height);
 }
+
+bool ifs_read_entry(const std::wstring &path, const std::string &dir_name, const std::string &file_name, std::vector<uint8_t> &out) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER fsz{};
+    bool ok = GetFileSizeEx(f, &fsz) && fsz.QuadPart >= 36;
+    uint8_t head[4096];
+    DWORD head_got = 0;
+    if (ok) {
+        DWORD to_read = DWORD(fsz.QuadPart < sizeof(head) ? fsz.QuadPart : sizeof(head));
+        ok = ReadFile(f, head, to_read, &head_got, nullptr) && head_got >= 36 && be32(head) == 0x6CAD8F89;
+    }
+    std::vector<uint8_t> big_head;
+    const uint8_t *mptr = nullptr;
+    size_t blob = 0, header = 0;
+    if (ok) {
+        uint16_t version = uint16_t(head[4] << 8 | head[5]);
+        header = version > 1 ? 36 : 20;
+        blob = be32(head + 16);
+        ok = blob > header && blob <= uint64_t(fsz.QuadPart) && (blob - header) < (16u << 20);
+        if (ok) {
+            if (blob <= head_got) {
+                mptr = head + header;
+            } else {
+                big_head.resize(blob - header);
+                LARGE_INTEGER pos{};
+                pos.QuadPart = LONGLONG(header);
+                DWORD got = 0;
+                ok = SetFilePointerEx(f, pos, nullptr, FILE_BEGIN) &&
+                     ReadFile(f, big_head.data(), DWORD(big_head.size()), &got, nullptr) && got == big_head.size();
+                if (ok) mptr = big_head.data();
+            }
+        }
+    }
+    KNode manifest;
+    if (ok) ok = kbin_parse(mptr, blob - header, manifest);
+    const KNode *dir = &manifest;
+    if (ok && !dir_name.empty()) {
+        dir = manifest.child(escape(dir_name));
+        if (!dir) dir = manifest.child(dir_name);
+        if (!dir) ok = false;
+    }
+    const KNode *node = nullptr;
+    if (ok) {
+        node = dir->child(escape(file_name));
+        if (!node) node = dir->child(escape(md5_hex(file_name)));
+        if (!node || node->value.size() < 8) ok = false;
+    }
+    if (ok) {
+        uint64_t off = uint64_t(blob) + node->u32(0);
+        uint32_t len = node->u32(1);
+        ok = off + len <= uint64_t(fsz.QuadPart) && len < (64u << 20);
+        if (ok) {
+            out.resize(len);
+            if (len > 0) {
+                LARGE_INTEGER pos{};
+                pos.QuadPart = LONGLONG(off);
+                DWORD got = 0;
+                ok = SetFilePointerEx(f, pos, nullptr, FILE_BEGIN) &&
+                     ReadFile(f, out.data(), len, &got, nullptr) && got == len;
+            }
+        }
+    }
+    CloseHandle(f);
+    if (!ok) out.clear();
+    return ok;
+}

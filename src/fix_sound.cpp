@@ -27,6 +27,7 @@ using FileFn = void *(__fastcall *)(void *out, const char *path, uint32_t flag, 
 using OpenFn = int(__cdecl *)(const char *path, uint16_t mode, int flags);
 using ReadFn = size_t(__cdecl *)(int file, uint8_t *data, uint32_t size);
 using CloseFn = void(__cdecl *)(int file);
+using ThreadCreateFn = int(__cdecl *)(int(__cdecl *)(void *), void *, int stack, int priority);
 
 static BankFn bank_orig;
 static DecodeFn decode_orig;
@@ -34,6 +35,7 @@ static FileFn file_orig;
 static OpenFn fs_open;
 static ReadFn fs_read;
 static CloseFn fs_close;
+static ThreadCreateFn avs_thread_create;
 
 struct Job {
     const uint8_t *data;
@@ -53,7 +55,10 @@ static std::deque<std::unique_ptr<Job>> jobs;
 static std::unordered_multimap<uint64_t, Job *> prefetched;
 static std::vector<std::vector<uint8_t>> files;
 static bool workers_started = false;
-static bool prefetch_done = false;
+static std::atomic<bool> prefetch_started{false};
+static std::atomic<bool> boot_ended{false};
+static std::atomic<bool> prefetch_running{false};
+static std::vector<std::string> default_banks;
 static std::vector<std::string> seen_paths;
 static std::wstring list_path;
 static std::atomic<int> reused{0};
@@ -130,9 +135,11 @@ static void worker() {
 }
 
 static void start_workers() {
+    std::lock_guard<std::mutex> g(m);
     if (workers_started) return;
     workers_started = true;
-    unsigned n = std::clamp(std::thread::hardware_concurrency(), 4u, 16u) - 2;
+    unsigned hw = std::thread::hardware_concurrency();
+    unsigned n = std::clamp(hw, 4u, 16u) - 2;
     for (unsigned i = 0; i < n; i++) std::thread(worker).detach();
 }
 
@@ -162,8 +169,9 @@ static void prefetch(const std::vector<std::string> &paths) {
     LARGE_INTEGER f, t0, t1;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&t0);
-    size_t count = 0, bytes = 0;
+    size_t count = 0, bytes = 0, bank_count = 0;
     for (auto &path : paths) {
+        if (boot_ended.load()) break;
         int file = fs_open(path.c_str(), 1, 0x1A4);
         if (file <= 0) continue;
         std::vector<uint8_t> data;
@@ -173,23 +181,32 @@ static void prefetch(const std::vector<std::string> &paths) {
         auto entries = s3p_entries(data.data(), data.size());
         if (entries.empty()) continue;
         bytes += data.size();
-        std::lock_guard<std::mutex> g(m);
-        files.push_back(std::move(data));
-        auto &kept = files.back();
-        for (auto &e : s3p_entries(kept.data(), kept.size())) {
-            auto job = std::make_unique<Job>();
-            job->data = e.first;
-            job->size = e.second;
-            job->hash = hash_bytes(e.first, e.second);
-            prefetched.emplace(job->hash, job.get());
-            queue.push_back(job.get());
-            jobs.push_back(std::move(job));
-            count++;
+        {
+            std::lock_guard<std::mutex> g(m);
+            if (boot_ended.load()) break;
+            files.push_back(std::move(data));
+            auto &kept = files.back();
+            bank_count++;
+            for (auto &e : s3p_entries(kept.data(), kept.size())) {
+                auto job = std::make_unique<Job>();
+                job->data = e.first;
+                job->size = e.second;
+                job->hash = hash_bytes(e.first, e.second);
+                prefetched.emplace(job->hash, job.get());
+                queue.push_back(job.get());
+                jobs.push_back(std::move(job));
+                count++;
+            }
         }
+        cv.notify_all();
+    }
+    {
+        std::lock_guard<std::mutex> g(m);
+        prefetch_running.store(false);
     }
     cv.notify_all();
     QueryPerformanceCounter(&t1);
-    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "sound prefetch: %zu sounds from %zu banks (%zu MB) queued in %.3fs", count, files.size(), bytes >> 20,
+    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "sound prefetch: %zu sounds from %zu banks (%zu MB) queued in %.3fs", count, bank_count, bytes >> 20,
            double(t1.QuadPart - t0.QuadPart) / f.QuadPart);
 }
 
@@ -202,23 +219,43 @@ static std::vector<std::string> learned_banks() {
 }
 
 static void remember_path(const char *path) {
+    std::lock_guard<std::mutex> g(m);
     seen_paths.emplace_back(path);
-    std::ofstream out(list_path, std::ios::trunc);
-    for (auto &p : seen_paths) out << p << "\n";
+}
+
+static std::vector<std::string> prefetch_paths;
+
+static int __cdecl prefetch_avs_entry(void *) {
+    prefetch(prefetch_paths);
+    return 0;
+}
+
+void sound_prefetch_start() {
+    if (!fs_open || !fs_read || !fs_close || list_path.empty()) return;
+    if (prefetch_started.exchange(true)) return;
+    start_workers();
+    std::wstring pcm = list_path.substr(0, list_path.find_last_of(L'\\') + 1) + L"pcm\\*.mfc";
+    WIN32_FIND_DATAW fd;
+    HANDLE any = FindFirstFileW(pcm.c_str(), &fd);
+    bool cached = any != INVALID_HANDLE_VALUE;
+    if (cached) FindClose(any);
+    if (cached) return;
+    auto paths = learned_banks();
+    if (paths.empty()) paths = default_banks;
+    if (paths.empty()) return;
+    prefetch_paths = std::move(paths);
+    prefetch_running.store(true);
+    if (!avs_thread_create || avs_thread_create(prefetch_avs_entry, nullptr, 0x100000, 1) <= 0) {
+        {
+            std::lock_guard<std::mutex> g(m);
+            prefetch_running.store(false);
+        }
+        cv.notify_all();
+    }
 }
 
 static void *__fastcall file_hook(void *out, const char *path, uint32_t flag, void *a4) {
-    if (!prefetch_done) {
-        prefetch_done = true;
-        auto learned = learned_banks();
-        start_workers();
-        std::wstring pcm = list_path.substr(0, list_path.find_last_of(L'\\') + 1) + L"pcm\\*.mfc";
-        WIN32_FIND_DATAW fd;
-        HANDLE any = FindFirstFileW(pcm.c_str(), &fd);
-        bool cached = any != INVALID_HANDLE_VALUE;
-        if (cached) FindClose(any);
-        if (!learned.empty() && !cached) prefetch(learned);
-    }
+    sound_prefetch_start();
     if (path) remember_path(path);
     return file_orig(out, path, flag, a4);
 }
@@ -311,9 +348,13 @@ static void *__fastcall bank_hook(void *out, void *data, void *a3, uint32_t flag
 }
 
 void sound_boot_finished() {
+    boot_ended.store(true);
     std::vector<Job *> leftover;
+    std::vector<std::string> paths_to_save;
     {
-        std::lock_guard<std::mutex> g(m);
+        std::unique_lock<std::mutex> g(m);
+        cv.wait(g, [] { return !prefetch_running.load(); });
+        paths_to_save = seen_paths;
         for (auto &p : prefetched)
             if (!p.second->claimed) {
                 p.second->claimed = true;
@@ -321,12 +362,40 @@ void sound_boot_finished() {
             }
         prefetched.clear();
     }
+    if (!paths_to_save.empty() && !list_path.empty()) {
+        std::ofstream out(list_path, std::ios::trunc);
+        for (auto &p : paths_to_save) out << p << "\n";
+    }
     for (Job *job : leftover) {
         wait_done(*job);
         if (!job->failed) release(job->result);
     }
     fb_log(SPICE_SDK_LOG_LEVEL_INFO, "sound prefetch: %d sounds reused, %zu unused", reused.load(), leftover.size());
     mfcache_report();
+}
+
+static std::vector<std::string> discover_default_banks(const Module &game) {
+    std::vector<std::string> out;
+    auto anchor = find_cstring(game, "/data/sound/ver6/bgm_00.s3p");
+    auto refs = anchor ? find_rip_refs(game, anchor) : std::vector<const uint8_t *>{};
+    if (refs.empty()) return out;
+    const uint8_t *begin = nullptr;
+    size_t len = 0;
+    if (!function_of(refs[0], begin, len)) return out;
+    for (const uint8_t *p = begin; p + 7 <= begin + len; p++) {
+        if (((p[0] & 0xF8) != 0x48 && (p[0] & 0xF8) != 0x40) || p[1] != 0x8D || (p[2] & 0xC7) != 0x05) continue;
+        const uint8_t *tgt = rel32_target(p, 3, 7);
+        if (!in_rdata(game, tgt, 16)) continue;
+        auto s = reinterpret_cast<const char *>(tgt);
+        if (std::strncmp(s, "/data/sound/", 12) != 0) continue;
+        size_t slen = 0;
+        while (slen < 128 && in_rdata(game, tgt + slen, 1) && s[slen]) slen++;
+        if (slen < 16 || slen >= 128 || s[slen] != 0) continue;
+        if (std::strcmp(s + slen - 4, ".s3p") != 0) continue;
+        std::string path(s, slen);
+        if (std::find(out.begin(), out.end(), path) == out.end()) out.push_back(std::move(path));
+    }
+    return out;
 }
 
 static bool apply(const Module &game) {
@@ -351,7 +420,9 @@ static bool apply(const Module &game) {
     fs_open = reinterpret_cast<OpenFn>(avs ? GetProcAddress(avs, "XCgsqzn000004e") : nullptr);
     fs_read = reinterpret_cast<ReadFn>(avs ? GetProcAddress(avs, "XCgsqzn0000051") : nullptr);
     fs_close = reinterpret_cast<CloseFn>(avs ? GetProcAddress(avs, "XCgsqzn0000055") : nullptr);
+    avs_thread_create = reinterpret_cast<ThreadCreateFn>(avs ? GetProcAddress(avs, "XCgsqzn0000004") : nullptr);
     list_path = cache_dir() + L"banks.txt";
+    if (!g_dry_run) default_banks = discover_default_banks(game);
     bool ok = hook("sound decode", decode, reinterpret_cast<void *>(decode_hook), reinterpret_cast<void **>(&decode_orig)) &&
               hook("sound bank", bank, reinterpret_cast<void *>(bank_hook), reinterpret_cast<void **>(&bank_orig));
     if (ok && loader && fs_open && fs_read && fs_close && !list_path.empty())

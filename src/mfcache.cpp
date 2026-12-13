@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <set>
 #include <string>
@@ -39,6 +41,22 @@ static const uint32_t file_magic = 0x31434D46;
 static std::atomic<bool> recording{true};
 static std::mutex used_lock;
 static std::set<std::wstring> used;
+
+struct PendingWrite {
+    uint64_t hash;
+    uint32_t size;
+    std::wstring path;
+    std::vector<uint8_t> data;
+};
+
+static std::mutex writer_lock;
+static std::condition_variable writer_cv;
+static std::deque<PendingWrite> writer_queue;
+static size_t writer_bytes = 0;
+static bool writer_started = false;
+static bool writer_busy = false;
+static bool writer_armed = false;
+static std::atomic<bool> deferring{false};
 
 static std::wstring name_for(uint64_t hash, uint32_t size) {
     wchar_t name[64];
@@ -128,9 +146,60 @@ static bool read_file(const std::wstring &path, std::vector<uint8_t> &data) {
     return ok;
 }
 
+static void writer_loop() {
+    for (;;) {
+        PendingWrite item;
+        {
+            std::unique_lock<std::mutex> g(writer_lock);
+            writer_cv.wait(g, [] { return writer_armed && !writer_queue.empty(); });
+            item = std::move(writer_queue.front());
+            writer_queue.pop_front();
+            writer_busy = true;
+        }
+        size_t sz = item.data.size();
+        if (write_file(item.path, item.data)) recorded++;
+        {
+            std::lock_guard<std::mutex> g(writer_lock);
+            writer_bytes -= sz;
+            writer_busy = false;
+        }
+        writer_cv.notify_all();
+    }
+}
+
+static bool find_pending(uint64_t hash, uint32_t size, std::vector<uint8_t> &out) {
+    std::lock_guard<std::mutex> g(writer_lock);
+    for (const auto &item : writer_queue) {
+        if (item.hash == hash && item.size == size) {
+            out = item.data;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void enqueue_write(uint64_t hash, uint32_t size, const std::wstring &path, std::vector<uint8_t> &&data) {
+    size_t sz = data.size();
+    if (deferring.load()) {
+        std::lock_guard<std::mutex> g(writer_lock);
+        if (writer_bytes + sz <= (512u << 20)) {
+            if (!writer_started) {
+                writer_started = true;
+                std::thread(writer_loop).detach();
+            }
+            writer_bytes += sz;
+            writer_queue.push_back({hash, size, path, std::move(data)});
+            if (writer_armed) writer_cv.notify_one();
+            return;
+        }
+    }
+    if (write_file(path, data)) recorded++;
+}
+
 class Recorder : public IMFSourceReader {
 public:
     Recorder(IMFSourceReader *real, uint64_t hash, uint32_t size) : real(real), hash(hash), size(size) {
+        log.data.reserve(std::min<size_t>(size_t(size) * 8 + 65536, 4u << 20));
         log.put(file_magic);
         log.put(hash);
         log.put(size);
@@ -266,7 +335,7 @@ private:
                 return;
             }
         }
-        if (write_file(path, log.data)) recorded++;
+        enqueue_write(hash, size, path, std::move(log.data));
     }
 
     IMFSourceReader *real;
@@ -418,7 +487,7 @@ static HRESULT WINAPI create_hook(IMFByteStream *stream, IMFAttributes *attrs, I
     Context c = context;
     if (!verify) {
         std::vector<uint8_t> data;
-        if (read_file(file_for(c.hash, c.size), data) && data.size() >= 16) {
+        if ((find_pending(c.hash, c.size, data) || read_file(file_for(c.hash, c.size), data)) && data.size() >= 16) {
             uint32_t m;
             uint64_t h;
             uint32_t s;
@@ -453,8 +522,15 @@ static HRESULT WINAPI create_hook(IMFByteStream *stream, IMFAttributes *attrs, I
 void mfcache_enter(uint64_t hash, uint32_t size) { context = {hash, size, create_orig != nullptr}; }
 void mfcache_leave() { context.active = false; }
 
+void mfcache_defer_writes() { deferring.store(true); }
+
 void mfcache_boot_finished() {
     if (!recording.exchange(false) || dir.empty()) return;
+    {
+        std::lock_guard<std::mutex> g(writer_lock);
+        writer_armed = true;
+    }
+    writer_cv.notify_all();
     std::set<std::wstring> keep;
     {
         std::lock_guard<std::mutex> g(used_lock);
@@ -462,6 +538,10 @@ void mfcache_boot_finished() {
     }
     if (keep.empty()) return;
     std::thread([keep = std::move(keep)] {
+        {
+            std::unique_lock<std::mutex> g(writer_lock);
+            writer_cv.wait(g, [] { return writer_queue.empty() && !writer_busy; });
+        }
         size_t removed = prune_dir(dir, L".mfc", keep);
         if (removed) fb_log(SPICE_SDK_LOG_LEVEL_INFO, "sound cache: removed %zu sounds this boot did not use", removed);
     }).detach();

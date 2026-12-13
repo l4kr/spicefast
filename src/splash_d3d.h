@@ -5,9 +5,17 @@
 #include <cstdint>
 #include <vector>
 
+struct IDirect3DDevice9;
 struct IDirect3DDevice9Ex;
+struct IDirect3DSwapChain9;
+
+struct PresentObserver {
+    void (*on_device)(IDirect3DDevice9 *dev) = nullptr;
+    void (*on_present)(IDirect3DDevice9 *dev, IDirect3DSwapChain9 *chain, double enter_s, double exit_s, HRESULT hr) = nullptr;
+};
 
 void splash_d3d_arm();
+void splash_d3d_set_observer(const PresentObserver &observer);
 bool splash_d3d_attach(IDirect3DDevice9Ex *device, bool multithreaded);
 int splash_d3d_heads(SIZE *sizes, int max);
 bool splash_d3d_covering(int head);

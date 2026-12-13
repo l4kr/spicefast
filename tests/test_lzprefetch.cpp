@@ -184,6 +184,33 @@ int main() {
     check(st.replayed > 0, "prefetched blobs were replayed");
     check(st.fallbacks > 0, "altered blob fell back");
     pre.stop();
+
+    {
+        std::vector<std::string> seed = {"data/graphic/0/missing.ifs", "data/graphic/0/active.ifs", "data/graphic/0/later.ifs"};
+        auto fake_exists = [](const std::wstring &p) -> bool { return p.find(L"missing.ifs") == std::wstring::npos; };
+        bool any = false;
+        auto paths = resolve_prefetch_paths(L"C:\\game\\", seed, any, fake_exists);
+        check(any && paths.size() == seed.size() && paths[0].empty() && paths[1] == L"C:\\game\\data\\graphic\\0\\active.ifs" &&
+                  paths[2] == L"C:\\game\\data\\graphic\\0\\later.ifs",
+              "missing archives leave empty placeholders so prefetch group indices match learned indices");
+        LzPrefetch grouped(2, 64ull << 20);
+        for (size_t i = 0; i < paths.size(); i++) {
+            if (paths[i].empty()) continue;
+            if (paths[i].find(L"active.ifs") != std::wstring::npos)
+                grouped.add(blobs[1].comp.data(), uint32_t(blobs[1].comp.size()), uint32_t(blobs[1].raw.size()), int(i));
+            if (paths[i].find(L"later.ifs") != std::wstring::npos)
+                grouped.add(blobs[2].comp.data(), uint32_t(blobs[2].comp.size()), uint32_t(blobs[2].raw.size()), int(i));
+        }
+        grouped.start();
+        for (int i = 0; i < 20000 && grouped.stats().decoded < 2; i++) Sleep(1);
+        grouped.advance(1);
+        check(grouped.stats().evicted == 0, "advancing to an archive after a missing one does not evict the current archive");
+        LzStream s(&grouped, false);
+        auto r = afp_load(s, blobs[1].comp, 65272);
+        check(r.ended && r.out == blobs[1].raw && grouped.stats().replayed == 1, "current archive replays after a missing earlier archive");
+        grouped.stop();
+    }
+
     if (failures == 0) std::printf("lzprefetch: all tests passed (replayed %llu, fallbacks %llu)\n", (unsigned long long)st.replayed,
                                    (unsigned long long)st.fallbacks);
     return failures == 0 ? 0 : 1;

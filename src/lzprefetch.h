@@ -4,11 +4,15 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
 #include "avslz.h"
+
+std::vector<std::wstring> resolve_prefetch_paths(const std::wstring &root, const std::vector<std::string> &seed, bool &any_exists,
+                                                 bool (*exists)(const std::wstring &) = nullptr);
 
 class LzPrefetch {
 public:

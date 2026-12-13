@@ -15,7 +15,7 @@ namespace {
 
 const char *const traced[] = {
     "CONFIGFILE_VERCHECK", "MONITOR_CHECK", "NETWORK_CONFIRM", "PACKAGE_DOWNLOAD",
-    "LOGO", "KONAMISTYLE", "TITLE", "CM", "CM_MV", "PLAY_DEMO", "TUTORIAL_DEMO", "CARD_ENTRY", "ERROR",
+    "LOGO", "TITLE", "CM", "CM_MV", "PLAY_DEMO", "TUTORIAL_DEMO", "CARD_ENTRY", "ERROR",
 };
 const char *const attract[] = {"TITLE", "CM", "CM_MV", "PLAY_DEMO", "TUTORIAL_DEMO", "CARD_ENTRY"};
 
@@ -98,6 +98,9 @@ void iidx_boot_finished() {
     charts_finished();
     fonts_finished();
     lz_report();
+    lz_prefetch_boot_finished();
+    adpcm_report();
+    atlas_pack_report();
     glyph_report();
     outline_report();
     glyph_flush();
@@ -110,15 +113,22 @@ static bool apply(const Module &game) {
     auto table = registry(game);
     if (table.empty()) {
         fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "scene trace: scene table not found in this version, skipped");
+        splash_abort();
         return false;
     }
-    bool any = false;
+    bool any = false, ends = false;
     for (size_t i = 0; i < count; i++) {
         labels[i] = std::string("scene ") + traced[i];
         const uint8_t *target = nullptr;
         for (auto &e : table)
             if (e.first == traced[i]) target = e.second;
-        any |= hook(labels[i].c_str(), target, detours[i], reinterpret_cast<void **>(&originals[i]));
+        bool on = hook(labels[i].c_str(), target, detours[i], reinterpret_cast<void **>(&originals[i]));
+        any |= on;
+        ends |= on && is_attract(traced[i]);
+    }
+    if (!ends) {
+        fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "scene trace: the title screen cannot be detected in this version; loading screen closed");
+        splash_abort();
     }
     return any;
 }
