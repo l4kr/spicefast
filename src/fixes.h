@@ -77,3 +77,4 @@ const uint8_t *find_tsc_calibration(const Module &avs, void ***slot);
 const uint8_t *find_inline_calibration(const Module &avs, const uint8_t **resume);
 const uint8_t *find_heap_clear(const Module &avs);
 void **find_device_slot(const Module &game);
+const void *monitor_mode_switch(uint8_t &offset, int32_t &mode);

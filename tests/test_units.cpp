@@ -1524,10 +1524,46 @@ static void test_frame_lock() {
     carried.clear();
     for (double t : drawn(119.9, 0.6, 0.0009, 6)) carried.feed(t + 21.0);
     check(!carried.locked(hz, got, span), "frames from before the check never count toward confirming it");
-    check(vblank_matches(119.982, 120.0), "a display running at the game's own reference rate under a rounded 120 Hz mode is used");    check(early_commit_open(0, 100, 2400, true), "the first round can still commit early before the game starts averaging");
-    check(!early_commit_open(1, 100, 2400, true), "a retry after the game decided a round never commits early, even with old clean frames on record");
-    check(!early_commit_open(0, 2399, 2400, true), "the deciding frame of a round never commits early");
-    check(!early_commit_open(0, 500, 2400, false), "once the game averages its samples, an early commit is no longer possible");
+    check(vblank_matches(119.982, 120.0), "a display running at the game's own reference rate under a rounded 120 Hz mode is used");
+    check(early_commit_open(0, 4, 100, 2400), "the first round can still commit early");
+    check(early_commit_open(1, 4, 100, 2400) && early_commit_open(3, 4, 100, 2400), "a retry round commits early once its own frames confirm the rate");
+    check(!early_commit_open(4, 4, 100, 2400), "after the game's last round nothing commits");
+    check(!early_commit_open(1, 1, 100, 2400), "in a mode where the game keeps its first round, nothing commits after it");
+    check(!early_commit_open(0, 4, 2399, 2400), "the deciding frame of a round never commits early");
+    check(early_commit_open(0, 1, 1100, 1200), "a round the game is already averaging can still commit once the frames settle");
+    {
+        auto game_keeps = [](int32_t frame, int32_t end, int32_t counted, double accum, double sample, double ref, int setting) {
+            double kept = 0.0;
+            while (frame < end) {
+                frame++;
+                kept = sample;
+                if (frame >= 460) {
+                    counted++;
+                    accum += sample - ref;
+                    if (counted >= int32_t(10 * setting + 0.5)) kept = accum / counted + ref;
+                }
+            }
+            return kept;
+        };
+        const double display = 60.0000267, dropped = 58.7, ref = 59.9;
+        int32_t frame = 1100, counted = 640;
+        double accum = counted * (dropped - ref);
+        check(std::fabs(game_keeps(1199, 1200, counted, accum, display, ref, 60) - display) > 0.5, "forcing only the last sample leaves the boot's dropped frames in the game's average");
+        prepare_commit(frame, 1200, counted);
+        check(frame == 1199 && game_keeps(frame, 1200, counted, accum, display, ref, 60) == display, "a commit after the game started averaging stores exactly the display rate");
+        frame = 300;
+        counted = 0;
+        prepare_commit(frame, 2400, counted);
+        check(frame == 2399 && game_keeps(frame, 2400, counted, 0.0, 120.0066, 119.982, 120) == 120.0066, "a commit before the game averages stores exactly the display rate");
+    }
+    RateWindow tdj = monitor_window(true, 119.0, 121.0);
+    check(tdj.contains(120.0066) && tdj.contains(119.982) && tdj.contains(119.88), "in 120 Hz mode a rate inside the game's own limits is used");
+    check(!tdj.contains(60.0) && !tdj.contains(59.94) && !tdj.contains(144.0) && !tdj.contains(121.5), "in 120 Hz mode a rate the game would reject is never used");
+    RateWindow ldj = monitor_window(false, 119.0, 121.0);
+    check(ldj.contains(60.0) && ldj.contains(59.94) && ldj.contains(60.0034), "in 60 Hz mode a 60 Hz or 59.94 Hz display rate is used");
+    check(ldj.contains(75.0) && ldj.contains(120.0066) && ldj.contains(144.0) && ldj.contains(165.0), "in 60 Hz mode any real display rate the game would keep is used");
+    check(!ldj.contains(1.0) && !ldj.contains(0.0) && !ldj.contains(-60.0) && !ldj.contains(5000.0) && !ldj.contains(std::nan("")), "a rate no display runs at is never used");
+    check(commit_rounds(true, 4) == 4 && commit_rounds(true, 0) == 1 && commit_rounds(false, 4) == 1, "spicefast commits in every round the game will run, and only the first when the game never retries");
     check(!vblank_matches(120.15, 120.0), "a vblank rate well away from the display's mode is never used");
 
     const double origin = 0.4;

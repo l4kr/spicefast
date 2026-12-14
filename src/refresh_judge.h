@@ -74,7 +74,16 @@ private:
 bool vblank_estimate(const CadenceFit &fit, VBlankEstimate &out);
 bool vblank_rate(const CadenceFit &fit, double &hz);
 bool vblank_matches(double hz, double signal_hz);
-bool early_commit_open(long rounds_decided, int32_t frame, int32_t end, bool before_averaging);
+bool early_commit_open(long rounds_decided, int rounds_allowed, int32_t frame, int32_t end);
+void prepare_commit(int32_t &frame, int32_t end, int32_t &counted);
+
+struct RateWindow {
+    double lo = 0.0;
+    double hi = 0.0;
+    bool contains(double hz) const { return hz >= lo && hz <= hi; }
+};
+RateWindow monitor_window(bool game_limits, double floor, double ceiling);
+int commit_rounds(bool game_limits, int round_limit);
 
 enum class CommitAction { Wait, VerifyLog, Commit };
 CommitAction decide_commit(bool locked, bool verify, bool verify_logged, bool (*validate)(void *), void *ctx);
