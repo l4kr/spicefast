@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <mmreg.h>
 #include <msacm.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -21,11 +22,13 @@
 #include "../src/font_memo.h"
 #include "../src/font_prep.h"
 #include "../src/game_id.h"
+#include "../src/hang_report.h"
 #include "../src/instance_lock.h"
 #include "../src/launch_args.h"
 #include "../src/outline_pass.h"
 #include "../src/refresh_judge.h"
 #include "../src/s3p.h"
+#include "../src/std_relay.h"
 #include "../src/splash_layout.h"
 #include "../src/splash_paint.h"
 #include "../src/art_place.h"
@@ -2129,6 +2132,153 @@ static void test_xrpc_cache() {
     }
 }
 
+static HANDLE parked_event = nullptr;
+
+__declspec(noinline) static DWORD WINAPI parked_in_test(LPVOID) {
+    WaitForSingleObject(parked_event, INFINITE);
+    return 7;
+}
+
+static void test_hang_report() {
+    parked_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    DWORD parked_id = 0;
+    HANDLE parked = CreateThread(nullptr, 0, parked_in_test, nullptr, 0, &parked_id);
+    Sleep(100);
+    std::vector<StuckThread> threads = capture_threads(GetCurrentThreadId());
+    const StuckThread *found = nullptr;
+    bool saw_self = false;
+    for (auto &t : threads) {
+        if (t.id == parked_id) found = &t;
+        if (t.id == GetCurrentThreadId()) saw_self = true;
+    }
+    check(!saw_self, "hang report skips the thread taking it");
+    check(found != nullptr, "hang report lists every other thread");
+    if (found) {
+        std::string line = hang_line(*found, true);
+        check(line.find("main") != std::string::npos, "hang report marks the main thread");
+        check(line.find("test_units.exe+0x") != std::string::npos, "hang report names the game code a thread waits in");
+        check(line.find("ntdll.dll+0x") != std::string::npos || line.find("KERNELBASE.dll+0x") != std::string::npos,
+              "hang report names the system call a thread waits in");
+        auto begin = reinterpret_cast<uintptr_t>(&parked_in_test);
+        bool in_parked = false;
+        for (auto pc : found->frames) in_parked |= pc >= begin && pc < begin + 0x80;
+        check(in_parked, "hang report walks back to the function that is waiting");
+        check(hang_line(*found, false).find("main") == std::string::npos, "hang report marks only the main thread");
+    }
+    SetEvent(parked_event);
+    check(WaitForSingleObject(parked, 2000) == WAIT_OBJECT_0, "threads keep running after a hang report");
+    DWORD code = 0;
+    GetExitCodeThread(parked, &code);
+    check(code == 7, "a reported thread finishes normally");
+    CloseHandle(parked);
+    CloseHandle(parked_event);
+    check(frame_name(0x10).rfind("0x", 0) == 0, "addresses outside any module print as raw addresses");
+}
+
+template <typename F> static bool finishes_within(DWORD ms, F fn) {
+    struct Job {
+        F fn;
+        HANDLE done;
+    };
+    auto job = new Job{fn, CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    HANDLE done = job->done;
+    std::thread([job] {
+        job->fn();
+        SetEvent(job->done);
+    }).detach();
+    return WaitForSingleObject(done, ms) == WAIT_OBJECT_0;
+}
+
+static std::string read_exactly(HANDLE pipe, size_t want) {
+    std::string got;
+    char buf[4096];
+    ULONGLONG deadline = GetTickCount64() + 5000;
+    while (got.size() < want && GetTickCount64() < deadline) {
+        DWORD ready = 0;
+        if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &ready, nullptr)) break;
+        if (!ready) {
+            Sleep(5);
+            continue;
+        }
+        DWORD n = 0;
+        DWORD take = DWORD(std::min<size_t>({sizeof(buf), want - got.size(), size_t(ready)}));
+        if (!ReadFile(pipe, buf, take, &n, nullptr) || !n) break;
+        got.append(buf, n);
+    }
+    return got;
+}
+
+static void test_hang_report_during_loads() {
+    static volatile LONG stop = 0;
+    HANDLE loader = CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+        while (!stop) {
+            HMODULE m = LoadLibraryW(L"winhttp.dll");
+            if (m) FreeLibrary(m);
+        }
+        return 0;
+    }, nullptr, 0, nullptr);
+    bool done = finishes_within(10000, [] {
+        for (int i = 0; i < 300; i++) capture_threads(0);
+    });
+    check(done, "hang report never waits on a thread it paused while that thread loads a DLL");
+    stop = 1;
+    WaitForSingleObject(loader, 5000);
+}
+
+static void test_std_relay() {
+    HANDLE out_before = GetStdHandle(STD_OUTPUT_HANDLE), err_before = GetStdHandle(STD_ERROR_HANDLE);
+    std_relay_remember();
+    HANDLE plugin_read = nullptr, plugin_write = nullptr;
+    CreatePipe(&plugin_read, &plugin_write, nullptr, 0);
+    SetStdHandle(STD_OUTPUT_HANDLE, plugin_write);
+    std_relay_watch();
+    HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
+    check(console != nullptr && console != plugin_write, "a plugin's console pipe gets a relay in front of it");
+    std::string sent;
+    for (int i = 0; i < 300000; i++) sent += char('a' + i % 26);
+    bool logged = finishes_within(3000, [console, &sent] {
+        for (size_t off = 0; off < sent.size(); off += 1000) {
+            DWORD put = 0;
+            WriteFile(console, sent.data() + off, 1000, &put, nullptr);
+        }
+    });
+    check(logged, "spice keeps logging while a plugin is not reading its console pipe");
+    bool queried = finishes_within(1000, [console] {
+        LARGE_INTEGER pos{};
+        SetFilePointerEx(console, LARGE_INTEGER{}, &pos, FILE_CURRENT);
+    });
+    check(queried, "the graphics driver's console check returns while a plugin is not reading");
+    check(read_exactly(plugin_read, sent.size()) == sent, "the plugin receives every console byte in order once it reads");
+
+    SetStdHandle(STD_OUTPUT_HANDLE, out_before);
+    std_relay_remember();
+    std_relay_watch();
+    check(GetStdHandle(STD_OUTPUT_HANDLE) == out_before && GetStdHandle(STD_ERROR_HANDLE) == err_before, "the console is left alone when nothing moved it");
+
+    HANDLE second_read = nullptr, second_write = nullptr;
+    CreatePipe(&second_read, &second_write, nullptr, 0);
+    SetStdHandle(STD_OUTPUT_HANDLE, second_write);
+    SetStdHandle(STD_ERROR_HANDLE, second_write);
+    std_relay_watch();
+    HANDLE out_now = GetStdHandle(STD_OUTPUT_HANDLE);
+    check(out_now != second_write && GetStdHandle(STD_ERROR_HANDLE) == out_now, "a console moved to a plugin's pipe is routed through one relay");
+    std::string line = "hello from spice\r\n";
+    bool line_done = finishes_within(1000, [out_now, &line] {
+        for (int i = 0; i < 2000; i++) {
+            DWORD put = 0;
+            WriteFile(out_now, line.data(), DWORD(line.size()), &put, nullptr);
+        }
+    });
+    check(line_done, "spice logs through the relay without waiting on the plugin");
+    std::string expect;
+    for (int i = 0; i < 2000; i++) expect += line;
+    check(read_exactly(second_read, expect.size()) == expect, "the plugin reads spice's log through the relay");
+    std_relay_watch();
+    check(GetStdHandle(STD_OUTPUT_HANDLE) == out_now, "a relayed console is not relayed twice");
+    SetStdHandle(STD_OUTPUT_HANDLE, out_before);
+    SetStdHandle(STD_ERROR_HANDLE, err_before);
+}
+
 int main() {
     test_xrpc_cache();
     test_eventlog();
@@ -2168,6 +2318,9 @@ int main() {
     test_adpcm();
     test_atlas_pack();
     test_glyph_outline_single_call();
+    test_hang_report();
+    test_hang_report_during_loads();
+    test_std_relay();
     if (failures == 0) std::printf("units: all tests passed\n");
     return failures == 0 ? 0 : 1;
 }

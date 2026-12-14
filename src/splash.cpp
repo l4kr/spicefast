@@ -558,7 +558,10 @@ static void tick() {
     double t = now();
     Found found;
     EnumWindows(find_game, reinterpret_cast<LPARAM>(&found));
-    if (found.dialog && !aborted.exchange(true)) fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "a message box opened during boot; loading screen closed so it shows");
+    if (found.dialog && !aborted.exchange(true)) {
+        fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "a message box opened during boot; loading screen closed so it shows");
+        report_stall("a message box opened during boot");
+    }
     if (caching_requested && !caching_shown && finish_at < 0) {
         caching_shown = true;
         pace.caching(t);
@@ -583,8 +586,10 @@ static void tick() {
         std::wcscpy(status, L"Checking display...");
     else if (first_boot || caching_shown)
         std::wcscpy(status, L"Caching...");
-    if (finish_at < 0 && !finished && t > pace.give_up() && !aborted.exchange(true))
+    if (finish_at < 0 && !finished && t > pace.give_up() && !aborted.exchange(true)) {
         fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "boot is taking unusually long; loading screen closed");
+        report_stall("boot stalled");
+    }
     if (aborted) {
         close_all();
         return;
@@ -903,6 +908,7 @@ static DWORD WINAPI splash_thread(LPVOID) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    report_stall_now();
     return 0;
 }
 
