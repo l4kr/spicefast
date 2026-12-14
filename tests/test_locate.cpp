@@ -114,6 +114,12 @@ static int iidx_main(const char *dir) {
         auto slot = find_device_slot(game);
         check(slot && rva(reinterpret_cast<const uint8_t *>(slot), L"bm2dx.dll") == 0xc1eb440, "the game's graphics device found");
     }
+    {
+        uint8_t off = 0;
+        int32_t mode = -1;
+        const void *getter = monitor_mode_switch(off, mode);
+        check(getter && rva(static_cast<const uint8_t *>(getter), L"bm2dx.dll") == 0x8556e0 && off == 8 && mode == 3, "the game's 120 Hz mode switch found, so 60 Hz mode is told apart");
+    }
     if (failures == 0) std::printf("locate iidx: all tests passed\n");
     return failures == 0 ? 0 : 1;
 }

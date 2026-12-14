@@ -31,8 +31,19 @@ static double *window = nullptr;
 static double wide[3];
 static uint32_t off_round = 0;
 static int round_limit = 0;
+using ModeFn = uint8_t *(__fastcall *)();
+static ModeFn mode_config = nullptr;
+static uint8_t off_mode = 0;
+static int32_t limited_mode = -1;
 
-static bool accepted(double hz) { return window && hz >= wide[0] && hz <= wide[2]; }
+static bool game_limits() {
+    if (!mode_config || limited_mode < 0) return true;
+    return *reinterpret_cast<int32_t *>(mode_config() + off_mode) == limited_mode;
+}
+
+static bool accepted(double hz) { return window && monitor_window(game_limits(), wide[0], wide[2]).contains(hz); }
+
+static int rounds_allowed() { return commit_rounds(game_limits(), round_limit); }
 
 static void widen_window() {
     if (window) std::memcpy(window, wide, sizeof(wide));
@@ -69,6 +80,15 @@ static bool apply(const Module &game) {
         std::memcpy(&off_round, r[0] + 2, 4);
         round_limit = r[0][6] + 1;
     }
+    Pattern mode;
+    parse_pattern("E8 ?? ?? ?? ?? 83 78 ?? ?? 0F 85", mode);
+    auto m = find_all(fn, l[0] - fn, mode);
+    const uint8_t *accept_path = rel32_target(eh[0] + 8, 2, 6);
+    if (m.size() == 1 && rel32_target(m[0] + 9, 2, 6) == accept_path && in_text(game, rel32_target(m[0], 1, 5), 8)) {
+        mode_config = reinterpret_cast<ModeFn>(const_cast<uint8_t *>(rel32_target(m[0], 1, 5)));
+        off_mode = m[0][7];
+        limited_mode = m[0][8];
+    }
     double floor = rip_double(el[0]), ceiling = rip_double(eh[0]);
     if (!(floor < ceiling && floor <= rip_double(l[0]) && floor <= rip_double(l[1]) && rip_double(h[0]) <= ceiling)) return patch_bytes(what, nullptr, nullptr, 0);
     auto slots = reinterpret_cast<double *>(near_alloc(fn, sizeof(wide)));
@@ -85,6 +105,12 @@ static bool apply(const Module &game) {
 }
 
 Fix fix_monitorcheck() { return {"monitor check settles after one round", apply}; }
+
+const void *monitor_mode_switch(uint8_t &offset, int32_t &mode) {
+    offset = off_mode;
+    mode = limited_mode;
+    return reinterpret_cast<const void *>(mode_config);
+}
 
 namespace {
 
@@ -110,13 +136,6 @@ int32_t averaging_from;
 uint32_t off_counted;
 using SettingFn = int(__fastcall *)(uint8_t *);
 SettingFn average_setting;
-
-bool before_averaging(uint8_t *self) {
-    int32_t frame = *reinterpret_cast<int32_t *>(self + off_frame);
-    int32_t counted = frame >= averaging_from ? *reinterpret_cast<int32_t *>(self + off_counted) : 0;
-    long long after = 10ll * average_setting(config_of());
-    return counted + 1 < after;
-}
 
 struct Display {
     double signal = 0.0;
@@ -392,8 +411,9 @@ void on_present(IDirect3DDevice9 *dev, IDirect3DSwapChain9 *chain, double enter_
         }
         hw_synced = present_sync.feed(enter_s, exit_s, ps_sample, vb_hz);
     }
+    bool pace = matches && game_limits();
     bool was_active = pacer.active();
-    pacer.observe_present(enter_s, exit_s, vb_seq, vb_hz, matches);
+    pacer.observe_present(enter_s, exit_s, vb_seq, vb_hz, pace);
     if (!was_active && pacer.active()) {
         InterlockedExchange(&vblanks.keep_alive, 1);
         fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: game was not syncing to display vblanks (%.1f fps on %.6f Hz display), pacing frames to vblank", pacer.unsynced_fps(), vb_hz);
@@ -401,7 +421,7 @@ void on_present(IDirect3DDevice9 *dev, IDirect3DSwapChain9 *chain, double enter_
         fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: vblank pacing disengaged");
     }
     bool pacer_synced = false;
-    if (pacer.should_wait(vb_seq, matches)) {
+    if (pacer.should_wait(vb_seq, pace)) {
         double deadline = now_seconds() + 0.020;
         AcquireSRWLockExclusive(&vblanks.lock);
         uint64_t waited_seq = vblanks.seq;
@@ -417,7 +437,7 @@ void on_present(IDirect3DDevice9 *dev, IDirect3DSwapChain9 *chain, double enter_
             pacer_synced = pacer.note_paced(waited_seq);
             exit_s = now_seconds();
         }
-    } else if (pacer.active() && matches) {
+    } else if (pacer.active() && pace) {
         pacer_synced = pacer.note_paced(vb_seq);
     }
     last_present_seq++;
@@ -444,7 +464,7 @@ bool vblank_reading(double &hz, double &origin, double &span, double &hz_err, in
 }
 
 void show_progress(uint8_t *self, RefreshJudge::State state, int32_t frame, int32_t end) {
-    bool quick = judge->target() > 0 && early_commit_open(rounds_logged, frame, end, before_averaging(self)) && (state != RefreshJudge::Stock || pacer.active());
+    bool quick = judge->target() > 0 && early_commit_open(rounds_logged, rounds_allowed(), frame, end) && (state != RefreshJudge::Stock || pacer.active());
     double live = *reinterpret_cast<double *>(self + off_sample);
     if (!(live > 1.0 && live < 1000.0)) live = judge->measured();
     double within = end > 0 ? std::clamp(double(frame) / end, 0.0, 1.0) : 0.0;
@@ -482,7 +502,7 @@ uint64_t __fastcall scene(uint8_t *self, uint64_t a, uint64_t b, uint64_t c) {
         }
         fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: display signal %.6f Hz%s%s, game window %s", judged.signal, accepted(judged.signal) ? "" : ", outside the range the game accepts, measuring as usual",
                verify ? ", verifying against the game's own measurement" : "", focus && GetForegroundWindow() == focus ? "in front" : "not in front");
-    } else if (display_recheck-- <= 0 && rounds_logged == 0) {
+    } else if (display_recheck-- <= 0 && rounds_logged < rounds_allowed()) {
         display_recheck = 30;
         Display now = display_of_game();
         if (!now.device.empty() && (now.device != judged.device || now.mode != judged.mode)) {
@@ -508,7 +528,7 @@ uint64_t __fastcall scene(uint8_t *self, uint64_t a, uint64_t b, uint64_t c) {
     show_progress(self, state, *frame, end);
     double hz = 0, origin = 0, span = 0, hz_err = 0, frame_hz = 0, frame_span = 0, restarted = -1;
     int missed = 0;
-    bool open = early_commit_open(rounds_logged, *frame, end, before_averaging(self));
+    bool open = early_commit_open(rounds_logged, rounds_allowed(), *frame, end);
     bool vb_ok = open && vblank_reading(hz, origin, span, hz_err, missed) && accepted(hz);
     bool fast_lock = vb_ok && frames.locked_sync(hz, origin, frame_hz, frame_span, &restarted);
     bool slow_lock = !fast_lock && vb_ok && frames.locked(hz, frame_hz, frame_span, &restarted);
@@ -528,18 +548,17 @@ uint64_t __fastcall scene(uint8_t *self, uint64_t a, uint64_t b, uint64_t c) {
     if (action != CommitAction::Commit) {
         bool deciding = *frame + 1 >= end;
         double pre_measured = deciding ? *reinterpret_cast<double *>(self + off_sample) : 0.0;
-        bool settled_early = false;
-        if (deciding && !verify && rounds_logged == 0 && accepted(pre_measured)) {
+        if (deciding && !verify && rounds_logged + 1 < rounds_allowed() && accepted(pre_measured)) {
             double r_hz = 0, r_span = 0;
             if (frames.steady_round(pre_measured, r_hz, r_span)) {
                 widen_window();
-                settled_early = true;
-                fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: round 1 steady (%.6f Hz over %.1f s), settling without retries", r_hz, r_span);
+                fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: round %d steady (%.6f Hz over %.1f s), settling early", int(rounds_logged) + 1, r_hz, r_span);
             }
         }
         uint64_t r = orig_scene(self, a, b, c);
+        bool retry = deciding && *frame == 0;
         if (deciding && InterlockedIncrement(&rounds_logged) <= 4) {
-            if (!verify && (settled_early || rounds_logged >= 4)) {
+            if (!verify && !retry) {
                 InterlockedExchange(&monitor_done, 1);
                 if (!vblanks.keep_alive) InterlockedExchange(&vblanks.stop, 1);
             }
@@ -554,9 +573,10 @@ uint64_t __fastcall scene(uint8_t *self, uint64_t a, uint64_t b, uint64_t c) {
                 fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: game measured %.9g Hz (drawing at %.4f fps); no vblank timing was available", measured, judge->measured());
             }
         }
+        if (deciding) frames.clear();
         return r;
     }
-    if (*frame < end - 1) *frame = end - 1;
+    prepare_commit(*frame, end, *reinterpret_cast<int32_t *>(self + off_counted));
     forced_hz = hz;
     widen_window();
     forcing = true;

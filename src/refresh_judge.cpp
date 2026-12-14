@@ -19,6 +19,8 @@ constexpr double kVblankMaxError = 0.003;
 constexpr double kFrameSpan = 3.0;
 constexpr double kLock = 0.02;
 constexpr double kSignal = 0.1;
+constexpr double kAnyDisplayLow = 20.0;
+constexpr double kAnyDisplayHigh = 1000.0;
 }
 
 double refresh_hz(uint32_t numerator, uint32_t denominator) {
@@ -416,8 +418,22 @@ bool FrameRun::locked(double vblank_hz, double &hz, double &span, double *restar
     return span >= kFrameSpan && std::fabs(hz - vblank_hz) + 3 * hz_error <= kLock;
 }
 
-bool early_commit_open(long rounds_decided, int32_t frame, int32_t end, bool before_averaging) {
-    return rounds_decided == 0 && frame + 1 < end && before_averaging;
+bool early_commit_open(long rounds_decided, int rounds_allowed, int32_t frame, int32_t end) {
+    return rounds_decided < rounds_allowed && frame + 1 < end;
+}
+
+void prepare_commit(int32_t &frame, int32_t end, int32_t &counted) {
+    if (frame < end - 1) frame = end - 1;
+    counted = 0;
+}
+
+RateWindow monitor_window(bool game_limits, double floor, double ceiling) {
+    if (game_limits) return {floor, ceiling};
+    return {kAnyDisplayLow, kAnyDisplayHigh};
+}
+
+int commit_rounds(bool game_limits, int round_limit) {
+    return game_limits && round_limit > 1 ? round_limit : 1;
 }
 
 CommitAction decide_commit(bool locked, bool verify, bool verify_logged, bool (*validate)(void *), void *ctx) {
