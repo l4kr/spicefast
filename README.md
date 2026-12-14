@@ -6,7 +6,7 @@ Cuts boot time for Vortex and To-DX on 64-bit spice2x by about **90%**.
 
 ## Getting started
 
-Requires 64-bit **spice2x 26-05-12 or newer**.
+Use **spice2x 26-12-07 or newer** for best performance.
 
 1. Grab `spicefast.dll` from [Releases](https://github.com/l4kr/spicefast/releases) and put it next to `spice64.exe` in each game's folder.
 2. In spicecfg, set **Inject EARLY DLL Hooks** (`-z`) to `spicefast.dll`.
