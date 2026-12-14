@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -29,6 +30,7 @@
 #include "../src/splash_paint.h"
 #include "../src/art_place.h"
 #include "../src/upload_queue.h"
+#include "../src/xrpc_cache.h"
 
 static int failures = 0;
 
@@ -1522,8 +1524,7 @@ static void test_frame_lock() {
     carried.clear();
     for (double t : drawn(119.9, 0.6, 0.0009, 6)) carried.feed(t + 21.0);
     check(!carried.locked(hz, got, span), "frames from before the check never count toward confirming it");
-    check(vblank_matches(119.982, 120.0), "a display running at the game's own reference rate under a rounded 120 Hz mode is used");
-    check(early_commit_open(0, 100, 2400, true), "the first round can still commit early before the game starts averaging");
+    check(vblank_matches(119.982, 120.0), "a display running at the game's own reference rate under a rounded 120 Hz mode is used");    check(early_commit_open(0, 100, 2400, true), "the first round can still commit early before the game starts averaging");
     check(!early_commit_open(1, 100, 2400, true), "a retry after the game decided a round never commits early, even with old clean frames on record");
     check(!early_commit_open(0, 2399, 2400, true), "the deciding frame of a round never commits early");
     check(!early_commit_open(0, 500, 2400, false), "once the game averages its samples, an early commit is no longer possible");
@@ -1842,7 +1843,258 @@ static void test_glyph_outline_single_call() {
     check(all_ok, "single GetGlyphOutline call matches two-call cacheability and stored byte count across all formats");
 }
 
+static std::vector<uint8_t> unhex(const char *s) {
+    std::vector<uint8_t> out;
+    for (size_t i = 0; s[i] && s[i + 1]; i += 2) {
+        char b[3] = {s[i], s[i + 1], 0};
+        out.push_back(static_cast<uint8_t>(std::strtoul(b, nullptr, 16)));
+    }
+    return out;
+}
+
+struct FakeServer {
+    int requests = 0;
+    int status = 200;
+    int body_error = 0;
+    std::string host = "example.test:80";
+    std::string served;
+    std::vector<std::string> urls;
+};
+static FakeServer server;
+static std::map<void *, std::string> fake_bodies;
+
+static int fake_request(void *h, uintptr_t method, const char *url, const char *const *, const void *, uintptr_t) {
+    server.requests++;
+    server.urls.push_back(url ? url : "");
+    fake_bodies[h] = server.served;
+    return method == 2 ? 0 : -9;
+}
+
+static int fake_get(void *h, uintptr_t kind, void *buf, uintptr_t size, const char *name) {
+    std::string v;
+    if (kind == 1) {
+        if (std::strcmp(name, "X-Eamuse-Info") == 0) v = "1-aaaaaaaa-bbbb";
+        else if (std::strcmp(name, "X-Compress") == 0) v = "lz77";
+        else return -3;
+    } else if (kind == 2) {
+        if (server.body_error) return server.body_error;
+        v = fake_bodies[h];
+    } else {
+        return -9;
+    }
+    if (v.size() > size) return -20;
+    std::memcpy(buf, v.data(), v.size());
+    return static_cast<int>(v.size());
+}
+
+static int fake_ctrl(void *, uintptr_t cmd, uintptr_t, uintptr_t) { return cmd == 2 ? server.status : 0; }
+
+static bool fake_origin(void *, std::string &out) {
+    out = server.host;
+    return true;
+}
+
+static int destroyed = 0;
+static void fake_destroy(void *h) {
+    destroyed++;
+    fake_bodies.erase(h);
+}
+
+static const char *crate_a = "697aadde3c745dc9a91172192c8d9c32540fcab0c3f0427f4e7f86c13e6d629a26a8d1ab619eb495ba30defc46481b2f465e46887b47d2e9328a01406d0e3535117d2182cbd5a6a4b21f03bbe2dcfbae809a3b1c391e12444abeb78e9323764cda889ad7cf162ec63b4250f323f736d7e2c4a574b34fa6285956f0e66ff017436885f1099acc307b2dbda23a57fde5357aeabe226e84a079f9d10fc10c92730f06d5fcb19dbfb0b60ab86276973e36b21c9e097a0959ce";
+static const char *crate_b = "4447e417a22272faae0edb328d47179cf5ac98ce5237197684e6ed0f06b3056adf4921e6ce6064dde06c112dcd40f9f8c24ad1e208d48af9a799a51527a33f2c673ebc879361c934863290e86b4926b85d320e9105a68b1a2c34b5b6d869c87efec7cb80d0f2a08d13efaeb82c1d19090859e51bcd8400e9c9c254500330825d8e775bbfdf06d71050c6d2b7ace94491820d819c16eb65ded3f4a507d947c4c30b1b5c9853d6ffe8b550bd24429367359dc011b9985293";
+static const char *crate_c = "369f682143745df190ad103b2380de1a172451b8c0ba636012589c5a624c7f9f6febef83d7bdedecc714efd71cd401075e485b833a6603c7278c064cb79ec9ca610f4ebd756b19b1015b4981f4e6ba94d45f4568411268473ab278ffa911467eecb8a33dce112cc50f7766c4e4ce7795b4b0d100b081a02e6f61c8df2eb2e8097685834aeab34dd52dbda23a57fde53ae6c29a6278c5ed37a82e0fc33e92730f";
+static const char *crate_url = "http://example.test/core/?model=LDJ:J:A:A:2026091600&f=IIDX34music.crate";
+
+static std::string game_call(XrpcCache &cache, const char *url, const char *info, const char *compress, const char *body_hex) {
+    static int next_handle = 1;
+    void *h = reinterpret_cast<void *>(static_cast<uintptr_t>(0x1000 + next_handle++));
+    std::string info_line = std::string("X-Eamuse-Info: ") + info;
+    std::string comp_line = std::string("X-Compress: ") + compress;
+    const char *headers[] = {info_line.c_str(), comp_line.c_str(), nullptr};
+    auto body = unhex(body_hex);
+    std::string seen;
+    int r = cache.request(h, 2, url, headers, body.data(), body.size());
+    seen += "request=" + std::to_string(r);
+    seen += " status=" + std::to_string(cache.ctrl(h, 2, 0, 0));
+    char buf[256];
+    for (const char *name : {"X-Eamuse-Info", "X-Compress", "X-Meta", "X-RPCMeta"}) {
+        int n = cache.get(h, 1, buf, 0x40, name);
+        seen += std::string(" ") + name + "=" + std::to_string(n) + ":" + (n > 0 ? std::string(buf, buf + n) : "");
+    }
+    int n = cache.get(h, 2, buf, sizeof(buf), nullptr);
+    seen += " body=" + std::to_string(n) + ":" + (n > 0 ? std::string(buf, buf + n) : "");
+    cache.destroy(h);
+    return seen;
+}
+
+static void test_xrpc_cache() {
+    {
+        std::string info = "1-5f3a2b1c-abcd";
+        auto body = unhex(crate_a);
+        std::vector<uint8_t> plain;
+        check(eamuse_decode(info, "lz77", body.data(), body.size(), plain), "an encrypted, compressed server request decodes");
+        auto want = unhex("a045807f00000038014363616c6c2e446d6f64656c2e4473726369642e42746167014a4949445833346d757369632e456d6574686f642e4370726f63bebebf000000005c000000154c444a3a4a3a413a413a323032363039313630300000000000000015303132333435363738394142434445463031323300000000000000095a453473414d4e51000000000000000663726174650000000000000231000000");
+        check(plain == want, "the decoded request matches the plaintext byte for byte");
+        std::vector<uint8_t> junk;
+        check(!eamuse_decode("garbage", "lz77", body.data(), body.size(), junk), "a malformed X-Eamuse-Info is rejected");
+        check(!eamuse_decode(info, "zip", body.data(), body.size(), junk), "an unknown compression is rejected");
+    }
+    {
+        const char *headers[] = {"Content-Type: x", "X-Eamuse-Info: 1-5f3a2b1c-abcd", "x-compress: lz77", nullptr};
+        check(httpac_header(headers, "X-Eamuse-Info") == "1-5f3a2b1c-abcd", "a request header is found by name");
+        check(httpac_header(headers, "X-Compress") == "lz77", "header names match without regard to case");
+        check(httpac_header(headers, "X-Missing").empty(), "a missing header reads as empty");
+        check(httpac_header(nullptr, "X-Eamuse-Info").empty(), "no header list reads as empty");
+    }
+    {
+        check(xrpc_cacheable_url(crate_url), "music.crate is cacheable");
+        check(xrpc_cacheable_url("http://x/?model=LDJ:J:A:A:2026091600&f=IIDX33music.crate"), "music.crate of another IIDX version is cacheable");
+        check(!xrpc_cacheable_url("http://x/?model=LDJ:J:A:A:2026091600&f=IIDX34pc.common"), "pc.common is never cached");
+        check(!xrpc_cacheable_url("http://x/?model=LDJ:J:A:A:2026091600&f=IIDX34music.crater"), "only the exact method name matches");
+        check(!xrpc_cacheable_url(nullptr), "no url is not cacheable");
+    }
+    {
+        std::vector<uint8_t> a, b, c;
+        auto ba = unhex(crate_a), bb = unhex(crate_b), bc = unhex(crate_c);
+        eamuse_decode("1-5f3a2b1c-abcd", "lz77", ba.data(), ba.size(), a);
+        eamuse_decode("1-11111111-2222", "lz77", bb.data(), bb.size(), b);
+        eamuse_decode("1-5f3a2b1c-abcd", "none", bc.data(), bc.size(), c);
+        std::string ka, kb, kc, kd;
+        check(xrpc_request_key(crate_url, a, ka) && xrpc_request_key(crate_url, b, kb) && xrpc_request_key(crate_url, c, kc), "request keys are made");
+        check(ka == kb, "the same request from a later boot (new tag, encryption key) has the same key");
+        check(ka != kc, "a request with different arguments has a different key");
+        check(xrpc_request_key("http://other.test/?model=LDJ:J:A:A:2026091600&f=IIDX34music.crate", a, kd) && kd != ka, "a different server has a different key");
+        std::vector<uint8_t> bad(a.begin(), a.begin() + 10);
+        check(!xrpc_request_key(crate_url, bad, kd), "a truncated request has no key");
+    }
+    {
+        XrpcReply r;
+        r.request_ret = 0;
+        r.status = 200;
+        r.headers = {{"X-Eamuse-Info", 15, "1-aaaaaaaa-bbbb"}, {"X-Meta", -3, ""}};
+        r.body_ret = 5;
+        r.body = {1, 2, 3, 4, 5};
+        r.saved_at = 1234567;
+        r.took_ms = 900;
+        std::string bytes = xrpc_reply_save("key-1", r);
+        XrpcReply back;
+        check(xrpc_reply_load(bytes, "key-1", back), "a saved reply loads");
+        check(back.status == 200 && back.body == r.body && back.body_ret == 5 && back.headers.size() == 2 && back.headers[0].value == "1-aaaaaaaa-bbbb" &&
+                  back.headers[1].ret == -3 && back.saved_at == 1234567 && back.took_ms == 900,
+              "a loaded reply matches what was saved");
+        check(!xrpc_reply_load(bytes, "key-2", back), "a reply saved for another request is not used");
+        check(!xrpc_reply_load(bytes.substr(0, bytes.size() - 1), "key-1", back), "a truncated reply file is not used");
+        std::string flipped = bytes;
+        flipped[flipped.size() / 2] ^= 0x40;
+        check(!xrpc_reply_load(flipped, "key-1", back), "a corrupted reply file is not used");
+    }
+    {
+        wchar_t tmp[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        std::wstring dir = std::wstring(tmp) + L"sf-xrpc-" + std::to_wstring(GetCurrentProcessId()) + L"\\";
+        HttpacApi api{fake_request, fake_get, fake_ctrl, fake_destroy, fake_origin};
+        server = {};
+        server.served = "reply-one";
+        std::string first, second, third;
+        {
+            XrpcCache boot1(api, dir, false);
+            first = game_call(boot1, crate_url, "1-5f3a2b1c-abcd", "lz77", crate_a);
+            check(server.requests == 1, "first boot asks the server for music.crate");
+            check(boot1.recorded() == 1 && boot1.replayed() == 0, "first boot saves the server's reply");
+        }
+        server.served = "reply-two";
+        {
+            XrpcCache boot2(api, dir, false);
+            int before = server.requests;
+            destroyed = 0;
+            second = game_call(boot2, crate_url, "1-11111111-2222", "lz77", crate_b);
+            check(server.requests == before, "second boot answers music.crate without contacting the server");
+            check(second == first, "the game reads the same status, headers and body as the first boot");
+            check(destroyed == 1, "the unused connection is still released");
+            check(boot2.replayed() == 1, "the replay is counted");
+            game_call(boot2, crate_url, "1-5f3a2b1c-abcd", "none", crate_c);
+            check(server.requests == before + 1, "a crate request with other arguments still goes to the server");
+            boot2.boot_finished();
+            third = game_call(boot2, crate_url, "1-11111111-2222", "lz77", crate_b);
+            check(server.requests == before + 2, "after boot, music.crate goes to the server again");
+            check(third.find("reply-two") != std::string::npos, "after boot, the game sees the server's current reply");
+        }
+        {
+            XrpcCache boot3(api, dir, false);
+            std::string fourth = game_call(boot3, crate_url, "1-5f3a2b1c-abcd", "lz77", crate_a);
+            check(fourth.find("reply-two") != std::string::npos, "the next boot replays the refreshed reply");
+        }
+        {
+            server.status = 500;
+            XrpcCache boot4(api, dir, false);
+            int before = server.requests;
+            std::string other = "http://example.test/core/?model=LDJ:J:A:A:2026091600&f=IIDX33music.crate";
+            game_call(boot4, other.c_str(), "1-5f3a2b1c-abcd", "lz77", crate_a);
+            boot4.boot_finished();
+            XrpcCache boot5(api, dir, false);
+            game_call(boot5, other.c_str(), "1-5f3a2b1c-abcd", "lz77", crate_a);
+            check(server.requests == before + 2, "a failed server reply is never saved or replayed");
+            server.status = 200;
+        }
+        {
+            XrpcCache boot6(api, dir, false);
+            int before = server.requests;
+            std::string other = "http://example.test/core/?model=LDJ:J:A:A:2026091600&f=IIDX34pc.common";
+            game_call(boot6, other.c_str(), "1-5f3a2b1c-abcd", "lz77", crate_a);
+            XrpcCache boot7(api, dir, false);
+            game_call(boot7, other.c_str(), "1-5f3a2b1c-abcd", "lz77", crate_a);
+            check(server.requests == before + 2, "requests other than music.crate always go to the server");
+        }
+        {
+            std::string other = "http://example.test/core/?model=LDJ:J:A:A:2026091600&f=IIDX32music.crate";
+            auto ok = unhex("2e6e736fb51f21c01f641a84f8f803e3e4a28f519a2c251da1971719149bdac89d097153b95f2e9e40b30668bb11762a40e33e0e2f3a77c19c7795ac2eaa30006052");
+            auto bad = unhex("2e6e736fb51f21c01f641a84f8f803e3e4a28f519a2c251da1971719149bdac89d097153b95f2e9e40b30668bb11762a40e33e0e2f3a77c19c7795ad2eaa30006052");
+            server.served.assign(bad.begin(), bad.end());
+            XrpcCache boot9(api, dir, false);
+            game_call(boot9, other.c_str(), "1-5f3a2b1c-abcd", "lz77", crate_a);
+            check(boot9.recorded() == 0, "a reply the server marks as failed is not saved");
+            server.served.assign(ok.begin(), ok.end());
+            game_call(boot9, other.c_str(), "1-5f3a2b1c-abcd", "lz77", crate_a);
+            check(boot9.recorded() == 1, "a reply the server marks as ok is saved");
+            server.served = "reply-two";
+        }
+        {
+            XrpcCache boot10(api, dir, false);
+            int before = server.requests;
+            server.host = "slow.test:443";
+            game_call(boot10, crate_url, "1-5f3a2b1c-abcd", "lz77", crate_a);
+            check(server.requests == before + 1, "the same request to another server is not answered from this server's copy");
+            server.host = "example.test:80";
+        }
+        {
+            server.body_error = -5;
+            std::string other = "http://example.test/core/?model=LDJ:J:A:A:2026091600&f=IIDX31music.crate";
+            XrpcCache boot11(api, dir, false);
+            std::string seen = game_call(boot11, other.c_str(), "1-5f3a2b1c-abcd", "lz77", crate_a);
+            check(seen.find("body=-5:") != std::string::npos, "a failed body read reaches the game unchanged");
+            check(boot11.recorded() == 0, "a failed body read is not saved");
+            server.body_error = 0;
+        }
+        {
+            XrpcCache boot8(api, dir, false);
+            int before = server.requests;
+            game_call(boot8, crate_url, "1-5f3a2b1c-abcd", "lz77", "00112233");
+            check(server.requests == before + 1, "a request that cannot be decoded goes to the server untouched");
+        }
+        WIN32_FIND_DATAW fd;
+        HANDLE f = FindFirstFileW((dir + L"*").c_str(), &fd);
+        if (f != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW((dir + fd.cFileName).c_str());
+            } while (FindNextFileW(f, &fd));
+            FindClose(f);
+        }
+        RemoveDirectoryW(dir.c_str());
+    }
+}
+
 int main() {
+    test_xrpc_cache();
     test_eventlog();
     test_spice_event_log();
     test_s3p();

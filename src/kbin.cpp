@@ -98,11 +98,11 @@ std::string KNode::text() const {
 bool kbin_parse(const uint8_t *buf, size_t size, KNode &root) {
     if (size < 12 || buf[0] != 0xA0 || (buf[1] != 0x42 && buf[1] != 0x45)) return false;
     bool sixbit = buf[1] == 0x42;
-    uint32_t node_len = be32(buf + 4);
-    if (8 + node_len + 4 > size) return false;
+    size_t node_len = be32(buf + 4);
+    if (size_t(12) + node_len > size) return false;
     const uint8_t *nodes = buf + 8, *nodes_end = nodes + node_len;
-    uint32_t data_len = be32(buf + 8 + node_len);
-    if (8 + node_len + 4 + data_len > size) return false;
+    size_t data_len = be32(buf + 8 + node_len);
+    if (size_t(12) + node_len + data_len > size) return false;
     Data data{buf + 12 + node_len, data_len};
     static const char sixbit_chars[] = "0123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
 
