@@ -10,6 +10,7 @@
 #include "fixes.h"
 #include "spicesdk.h"
 #include "splash_d3d.h"
+#include "std_relay.h"
 
 using NextThreadFn = LONG(NTAPI *)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
 using SnapFn = HANDLE(WINAPI *)(DWORD, DWORD);
@@ -235,9 +236,14 @@ static FARPROC WINAPI proc_hook(HMODULE m, LPCSTR name) {
     return fn;
 }
 
+void relay_console() {
+    if (std_relay_watch()) fb_log(SPICE_SDK_LOG_LEVEL_INFO, "a plugin took over the console; spicefast relays it so the boot never waits on the plugin");
+}
+
 static void library_loaded(HMODULE m) {
     if (!m) return;
     DWORD err = GetLastError();
+    relay_console();
     install_tsc();
     splash_d3d_arm();
     SetLastError(err);

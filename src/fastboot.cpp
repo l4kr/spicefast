@@ -10,6 +10,7 @@
 #include <string>
 #include <algorithm>
 #include <memory>
+#include <atomic>
 #include <vector>
 
 #include "MinHook.h"
@@ -21,6 +22,8 @@
 #include "game_id.h"
 #include "splash_d3d.h"
 #include "splash_paint.h"
+#include "hang_report.h"
+#include "std_relay.h"
 
 static SPICE_SDK_V0 sdk{};
 static bool sdk_ready = false;
@@ -29,6 +32,7 @@ static std::vector<std::pair<int, std::string>> pending_logs;
 static FILE *log_file = nullptr;
 static bool log_file_tried = false;
 static InstanceLock instance;
+static DWORD main_thread = 0;
 
 double fb_uptime() {
     FILETIME created, exited, kernel, user, now;
@@ -219,6 +223,7 @@ void install() {
     static bool done = false;
     if (done && !g_dry_run) return;
     done = true;
+    if (!g_dry_run) relay_console();
     MH_STATUS mh = g_dry_run ? MH_OK : MH_Initialize();
     if (mh != MH_OK && mh != MH_ERROR_ALREADY_INITIALIZED) {
         fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "MinHook init failed, nothing applied");
@@ -245,6 +250,20 @@ void install() {
         fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "hooks could not be enabled");
     }
     fb_log(SPICE_SDK_LOG_LEVEL_INFO, "%d of %d boot fixes active", applied, total);
+}
+
+static std::atomic<const char *> stall_reason{nullptr};
+
+void report_stall(const char *why) {
+    const char *none = nullptr;
+    stall_reason.compare_exchange_strong(none, why);
+}
+
+void report_stall_now() {
+    const char *why = stall_reason.exchange(nullptr);
+    if (!why) return;
+    fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "%s; where each thread is waiting:", why);
+    for (auto &t : capture_threads(0)) fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "%s", hang_line(t, t.id == main_thread).c_str());
 }
 
 static void __cdecl on_destroy() {
@@ -274,6 +293,8 @@ SPICE_SDK_ENTRY_POINT spice_sdk_entry_point(spice_sdk_init_func *init) {
 
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
+        main_thread = GetCurrentThreadId();
+        std_relay_remember();
         wchar_t name[64];
         swprintf(name, 64, L"Local\\spicefast-%lu", GetCurrentProcessId());
         CreateMutexW(nullptr, FALSE, name);
