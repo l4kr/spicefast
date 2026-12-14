@@ -1,21 +1,24 @@
 #include <windows.h>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "fixes.h"
+#include "scan.h"
 #include "spicesdk.h"
 
 double fb_uptime();
 void iidx_boot_finished();
+void xrpc_boot_finished();
 
 namespace {
 
 const char *const traced[] = {
     "CONFIGFILE_VERCHECK", "MONITOR_CHECK", "NETWORK_CONFIRM", "PACKAGE_DOWNLOAD",
-    "LOGO", "TITLE", "CM", "CM_MV", "PLAY_DEMO", "TUTORIAL_DEMO", "CARD_ENTRY", "ERROR",
+    "LOGO", "TITLE", "CM", "CM_MV", "PLAY_DEMO", "TUTORIAL_DEMO", "CARD_ENTRY",
 };
 const char *const attract[] = {"TITLE", "CM", "CM_MV", "PLAY_DEMO", "TUTORIAL_DEMO", "CARD_ENTRY"};
 
@@ -34,10 +37,6 @@ bool is_attract(const char *name) {
 template <size_t I>
 void *created() {
     fb_log(SPICE_SDK_LOG_LEVEL_INFO, "scene %s at %.3fs", traced[I], fb_uptime());
-    if (std::strcmp(traced[I], "ERROR") == 0) {
-        splash_abort();
-        fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "the game opened its error screen; loading screen closed so the error shows");
-    }
     if (is_attract(traced[I]) && InterlockedExchange(&booted, 1) == 0) iidx_boot_finished();
     return originals[I]();
 }
@@ -65,6 +64,55 @@ bool scene_name(const Module &m, const uint8_t *s, std::string &out) {
         out += c;
     }
     return false;
+}
+
+using DrawChecks = void (*)(void *, void *, void *, void *);
+DrawChecks checks_orig = nullptr;
+size_t status_offset = 0, status_count = 0;
+std::atomic<bool> check_failed{false};
+
+void checks_hook(void *self, void *a, void *b, void *c) {
+    if (!check_failed) {
+        auto status = reinterpret_cast<const int32_t *>(static_cast<const uint8_t *>(self) + status_offset);
+        for (size_t i = 0; i < status_count; i++) {
+            if (status[i] != 3) continue;
+            if (!check_failed.exchange(true)) {
+                splash_abort();
+                fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "error on the boot check screen; loading screen closed so it shows");
+            }
+            break;
+        }
+    }
+    checks_orig(self, a, b, c);
+}
+
+const uint8_t *find_check_list(const Module &game) {
+    auto refs = find_rip_refs(game, find_cstring(game, "<color ffffffff>:</color>ERROR"));
+    const uint8_t *fn = nullptr;
+    size_t len = 0;
+    if (refs.size() != 1 || refs[0][0] != 0x4C || refs[0][1] != 0x8D || refs[0][2] != 0x3D) return nullptr;
+    if (!function_of(refs[0], fn, len) || !is_entry(fn)) return nullptr;
+    Pattern self, loop, cases, step;
+    parse_pattern("48 8B E9", self);
+    parse_pattern("BB ?? 00 00 00 48 8D 7D ??", loop);
+    parse_pattern("8B 07 85 C0 0F 84 ?? ?? ?? ?? 83 E8 01 74 ?? 83 E8 01 74 ?? 83 E8 01 74 ??", cases);
+    parse_pattern("83 C3 ?? 48 83 C7 04 48 83 C6 08 81 FB ?? ?? 00 00", step);
+    auto s = find_all(fn, len < 0x30 ? len : 0x30, self);
+    auto l = find_all(fn, len, loop);
+    auto c = find_all(fn, len, cases);
+    auto e = find_all(fn, len, step);
+    if (s.size() != 1 || l.size() != 1 || c.size() != 1 || e.size() != 1) return nullptr;
+    const uint8_t *error_case = c[0] + 25 + static_cast<int8_t>(c[0][24]);
+    static const uint8_t uses_error_text[5] = {0x4C, 0x89, 0x7C, 0x24, 0x20};
+    if (!in_text(game, error_case, 5) || std::memcmp(error_case, uses_error_text, 5) != 0) return nullptr;
+    uint32_t first, last;
+    std::memcpy(&first, l[0] + 1, 4);
+    std::memcpy(&last, e[0] + 13, 4);
+    uint32_t stride = e[0][2];
+    if (!stride || last <= first || (last - first) % stride || (last - first) / stride > 32) return nullptr;
+    status_offset = l[0][8];
+    status_count = (last - first) / stride;
+    return fn;
 }
 
 std::vector<std::pair<std::string, const uint8_t *>> registry(const Module &game) {
@@ -99,6 +147,7 @@ void iidx_boot_finished() {
     fonts_finished();
     lz_report();
     lz_prefetch_boot_finished();
+    xrpc_boot_finished();
     adpcm_report();
     atlas_pack_report();
     glyph_report();
@@ -130,6 +179,7 @@ static bool apply(const Module &game) {
         fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "scene trace: the title screen cannot be detected in this version; loading screen closed");
         splash_abort();
     }
+    hook("boot check errors", find_check_list(game), reinterpret_cast<void *>(checks_hook), reinterpret_cast<void **>(&checks_orig));
     return any;
 }
 

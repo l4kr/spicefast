@@ -43,6 +43,8 @@ static const std::map<std::string, std::set<uintptr_t>> iidx_want = {
     {"scene PLAY_DEMO", {0x888580}},
     {"scene TUTORIAL_DEMO", {0x889770}},
     {"scene CARD_ENTRY", {0x887b70}},
+    {"boot check errors", {0x859340}},
+    {"server reply cache", {0x67d00, 0x69820, 0x6aad0, 0x67c40}},
     {"monitor check window", {0x84df47, 0x84df6d, 0x84dfa4}},
     {"monitor check scene", {0x84de10}},
     {"logo screens", {0x84f2b0}},

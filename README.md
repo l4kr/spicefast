@@ -60,7 +60,7 @@ On first launch, Spicefast will cache data to %LOCALAPPDATA%\spicefast
 
 - Monitor check drops from ~17–80 s to ~1 s; paces frames to your real refresh during play when the game doesn't sync.
 - Skips warning screens, logos, and fixed pauses between boot checks.
-- Caches chart stats, font glyphs, and CPU clock calibration between boots.
+- Caches chart stats, song clear rates, font glyphs, and CPU clock calibration between boots.
 
 <details>
 <summary>What gets sped up</summary>
@@ -70,6 +70,7 @@ On first launch, Spicefast will cache data to %LOCALAPPDATA%\spicefast
 | Monitor check | ~17–80 s → ~1 s | Measures the display's real refresh and passes the exact rate; paces frames during play when the game doesn't sync |
 | Warning and logo screens | ~18 s | Skipped via the game's skip path |
 | Chart stats for every song | ~3 s | Scanned on several cores (~0.5 s) on first launch; cached after that |
+| Song clear rates | 2 server round trips | Replays the last saved server reply during boot; normal checks after boot refresh it |
 | Device and backup check pauses | — | Skips fixed pauses between device checks and after the backup data check |
 | Boot files | — | Opened ahead of time on several threads |
 | Fonts | — | Registers fonts ahead of time; batches font texture uploads together |
