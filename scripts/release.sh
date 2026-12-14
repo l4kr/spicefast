@@ -95,7 +95,7 @@ if "$DRY_RUN"; then
     exit 0
 fi
 rm -f "$ASSET"
-cmd.exe //c build.cmd
+cmd.exe //c "$(cygpath -w "$ROOT/build.cmd")"
 [ -s "$ASSET" ] || { echo "The build did not produce $ASSET." >&2; exit 1; }
 git tag -a "$TAG" -m "$NAME $NEXT" HEAD
 if ! git push --quiet origin "refs/tags/$TAG"; then
