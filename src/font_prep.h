@@ -20,9 +20,9 @@ class FontPrep {
 public:
     void expect(const std::vector<FontSeen> &list);
     bool provide(size_t index, std::vector<uint8_t> bytes, void *handle, uint32_t count);
-    void *claim(const void *data, uint32_t size, uint32_t *count, unsigned wait_ms);
+    void *claim(const void *data, uint32_t size, uint32_t *count, unsigned wait_ms, uint64_t *hash = nullptr);
     std::vector<void *> unclaimed();
-    void seen(const void *data, uint32_t size);
+    void seen(const void *data, uint32_t size, uint64_t known = 0);
     std::vector<FontSeen> calls();
 
 private:

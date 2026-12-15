@@ -365,6 +365,7 @@ void install_tsc() {
     MH_STATUS init = MH_Initialize();
     if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) return;
     auto t = const_cast<uint8_t *>(fn);
+    scan_memo_touch(t - 8, 24);
     if (MH_CreateHook(t, reinterpret_cast<void *>(calibrate_hook), reinterpret_cast<void **>(&calibrate_orig)) != MH_OK ||
         MH_EnableHook(t) != MH_OK) {
         fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "cpu clock calibration: hook failed, skipped");

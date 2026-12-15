@@ -17,24 +17,38 @@
 #include "../src/boot_files.h"
 #include "../src/boot_timing.h"
 #include "../src/flat_cache.h"
-#include "../src/read_ahead.h"
 #include "../src/cache_prune.h"
 #include "../src/chart_cache.h"
+#include "../src/dc_fonts.h"
+#include "../src/drive_ahead.h"
 #include "../src/eventlog_cache.h"
 #include "../src/font_memo.h"
 #include "../src/font_prep.h"
 #include "../src/game_id.h"
+#include "../src/glyph_store.h"
+#include "../src/gd_afp.h"
+#include "../src/gd_steps.h"
+#include "../src/gd_pack.h"
+#include "../src/gd_lzss.h"
 #include "../src/hang_report.h"
+#include "../src/hash_memo.h"
 #include "../src/instance_lock.h"
+#include "../src/ip_table.h"
 #include "../src/launch_args.h"
 #include "../src/outline_pass.h"
+#include "../src/read_ahead.h"
+#include "../src/rect_copy.h"
 #include "../src/refresh_judge.h"
 #include "../src/s3p.h"
 #include "../src/std_relay.h"
 #include "../src/splash_layout.h"
 #include "../src/splash_paint.h"
+#include "../src/thread_snaps.h"
+#include "../src/prepared_memory.h"
 #include "../src/art_place.h"
+#include "../src/asio_lookup.h"
 #include "../src/upload_queue.h"
+#include "../src/xml_cache_rule.h"
 #include "../src/xrpc_cache.h"
 
 static int failures = 0;
@@ -141,6 +155,24 @@ static void test_eventlog() {
     DWORD got = 0, need = 0;
     check(multi.read(fake_read, reinterpret_cast<HANDLE>(2), EVENTLOG_SEQUENTIAL_READ | EVENTLOG_FORWARDS_READ, 0,
                      big.data(), 250, &got, &need) && got == 200, "a larger buffer gets as many whole records as fit");
+    EventLogCache nobuf;
+    fake = {};
+    fake.records.push_back(make_record(1, 100));
+    check(!nobuf.read(fake_read, reinterpret_cast<HANDLE>(6), EVENTLOG_SEQUENTIAL_READ | EVENTLOG_FORWARDS_READ, 0, nullptr, 0, &got, &need) &&
+              GetLastError() == ERROR_INVALID_PARAMETER,
+          "a read with no buffer is refused the way Windows refuses it, whatever size it asks for");
+    if (HANDLE real = OpenEventLogW(nullptr, L"Application")) {
+        DWORD real_got = 77, our_got = 77, real_need = 5, our_need = 5;
+        SetLastError(0);
+        BOOL real_ok = ReadEventLogA(real, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_FORWARDS_READ, 0, nullptr, 0, &real_got, &real_need);
+        DWORD real_err = GetLastError();
+        EventLogCache mine;
+        SetLastError(0);
+        BOOL our_ok = mine.read(ReadEventLogA, real, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_FORWARDS_READ, 0, nullptr, 0, &our_got, &our_need);
+        check(our_ok == real_ok && GetLastError() == real_err && our_got == real_got && our_need == real_need,
+              "a read with no buffer gets exactly the answer the real Windows event log gives");
+        CloseEventLog(real);
+    }
 
     fake = {};
     fake.records.push_back(make_record(7, 100));
@@ -238,6 +270,9 @@ static void test_boot_timing() {
     check(!odd.first && odd.expected() == 20.0, "an unreadable timing keeps the default pace without the note");
     write_text(file, "900\n");
     check(read_boot_timing(timeline, file).expected() == 20.0, "an implausible timing is ignored");
+    write_text(file, "2.4\n");
+    BootTiming quick = read_boot_timing(timeline, file);
+    check(quick.expected() > 2.39 && quick.expected() < 2.41, "a game that boots in under three seconds still paces its bar on the last boot");
 
     BootTiming both;
     both.warm = boot_plan(6.7, 12.0, 15.9);
@@ -375,6 +410,13 @@ static void test_utility_cmdline() {
     check(is_utility_cmdline(L"\"C:\\Games\\My Game\\spice64.exe\" --CFG"), "--CFG is matched case-insensitively");
     check(!is_utility_cmdline(L"spice64.exe cfg"), "bare cfg without a leading dash is not a utility launch");
     check(!is_utility_cmdline(L"\"C:\\Games\\-cfg\\spice64.exe\" -w"), "executable path containing -cfg is ignored");
+    const wchar_t *plain = L"\"C:\\Games\\GITADORA\\spice64.exe\" -w -z spicefast.dll -k ifs_hook.dll";
+    check(warm_up_safe(plain, false), "the graphics driver loads ahead on a normal launch, layeredfs included");
+    check(!warm_up_safe(L"spice64.exe -w -pebprint", false), "the graphics driver is not loaded ahead when spice lists every module after the game loads");
+    check(!warm_up_safe(L"spice64.exe -AUTOMAP -z spicefast.dll", false) && !warm_up_safe(L"spice64.exe --netdump", false),
+          "the graphics driver is not loaded ahead when spice patches every module for automap or netdump");
+    check(!warm_up_safe(plain, true), "the graphics driver is not loaded ahead when spice hooks unisintr after the game loads");
+    check(warm_up_safe(L"\"C:\\-pebprint\\spice64.exe\" -w", false), "a folder named like a spice option doesn't stop the warm-up");
 }
 
 static void test_instance_lock_name() {
@@ -462,6 +504,30 @@ static void test_game_windows() {
     GameWindows none = classify_game_windows({});
     check(empty(none.main) && empty(none.sub) && none.main_index == -1 && none.sub_index == -1,
           "before the game opens a window nothing is classified");
+    RECT gd_main{0, 0, 1920, 1080}, gd_left{0, 0, 1080, 1920}, gd_right{0, 0, 1080, 1920}, gd_small{0, 0, 800, 1280};
+    GameWindows arena = classify_game_windows({gd_left, gd_small, gd_main, gd_right}, {L"LEFT", L"SMALL", L"GITADORA", L"RIGHT"});
+    check(arena.main_index == 2 && arena.sub_index == 1, "on a Gitadora cabinet the GITADORA window gets the loading screen and the SMALL touch window gets the art");
+    GameWindows arena_early = classify_game_windows({gd_left, gd_main}, {L"LEFT", L"GITADORA"});
+    check(arena_early.main_index == 1 && arena_early.sub_index == -1, "the Gitadora side panels never take the loading screen");
+    GameWindows untitled = classify_game_windows({landscape, portrait}, {L"", L""});
+    check(untitled.main_index == 1 && untitled.sub_index == 0, "windows without cabinet names are classified by shape");
+}
+
+static void test_overlay_size() {
+    SIZE uhd = overlay_size(3840, 2160, true);
+    check(uhd.cx == 1920 && uhd.cy == 1080, "a 4K game screen gets its loading screen drawn at 1080p and scaled up, so it costs a quarter of the memory");
+    SIZE fhd = overlay_size(1920, 1080, true);
+    check(fhd.cx == 1920 && fhd.cy == 1080, "a 1080p game screen gets its loading screen at full size");
+    SIZE qhd = overlay_size(2560, 1440, true);
+    check(qhd.cx == 2560 && qhd.cy == 1440, "a 1440p game screen keeps a sharp loading screen");
+    SIZE port = overlay_size(1080, 1920, true);
+    check(port.cx == 1080 && port.cy == 1920, "a portrait game screen keeps its loading screen at full size");
+    SIZE eight = overlay_size(7680, 4320, true);
+    check(eight.cx == 1920 && eight.cy == 1080, "an 8K game screen also gets a 1080p loading screen");
+    SIZE odd = overlay_size(3841, 2161, true);
+    check(odd.cx == 3841 && odd.cy == 2161, "a screen that does not halve evenly keeps its full size");
+    SIZE sharp = overlay_size(3840, 2160, false);
+    check(sharp.cx == 3840 && sharp.cy == 2160, "SOUND VOLTEX and beatmania IIDX keep a full 4K loading screen");
 }
 
 static void test_exclusive_fullscreen() {
@@ -731,6 +797,595 @@ static void test_splash_theme() {
     splash_paint_bar(px.data(), 1920, 1080, 1.0);
     uint32_t green = px[size_t(portrait.bar_y + portrait.bar_h / 2) * 1920 + portrait.bar_x + portrait.bar_w / 2];
     check(((green >> 8) & 255) > ((green >> 16) & 255), "the Vortex bar stays green");
+
+    SplashFinish gd_mid = splash_finish(gitadora_theme(), 0.04);
+    check(gd_mid.fill > 0.0 && gd_mid.fill < 1.0 && gd_mid.alpha > 0.0 && gd_mid.alpha < 1.0 && !gd_mid.closed, "the GITADORA title starts showing through the moment it appears while the bar finishes filling");
+    check(splash_finish(gitadora_theme(), 0.1).fill == 1.0 && !splash_finish(gitadora_theme(), 0.1).closed, "the GITADORA bar is full before the loading screen is gone");
+    check(splash_finish(gitadora_theme(), 0.13).closed, "the GITADORA loading screen is gone 0.13 s after the title appears");
+    check(splash_fade_start(gitadora_theme()) == 0.0 && splash_fade_start(vortex_theme()) == vortex_theme().finish_fill, "only GITADORA fades while its bar fills");
+    SplashFinish sv_mid = splash_finish(vortex_theme(), 0.4);
+    check(sv_mid.fill == 1.0 && sv_mid.alpha > 0.0 && sv_mid.alpha < 1.0 && !sv_mid.closed, "SOUND VOLTEX keeps its unhurried bar fill and fade");
+    check(!splash_finish(iidx_theme(), 0.5).closed && splash_finish(iidx_theme(), 0.56).closed, "beatmania IIDX keeps its 0.55 s finish");
+    SplashFinish start = splash_finish(gitadora_theme(), 0.0);
+    check(start.fill == 0.0 && start.alpha == 1.0 && !start.closed, "the finish starts from where the bar was");
+}
+
+static void test_ip_table() {
+    alignas(MIB_IPADDRTABLE) unsigned char buf[sizeof(DWORD) + 3 * sizeof(MIB_IPADDRROW)] = {};
+    auto table = reinterpret_cast<MIB_IPADDRTABLE *>(buf);
+    table->dwNumEntries = 2;
+    table->table[0].dwAddr = 0x0100007F;
+    table->table[1].dwAddr = 0x070CA8C0;
+    check(ip_parse("10.100.100.10") == 0x0A64640A, "a dotted address becomes the value Windows stores");
+    check(ip_parse("255.0.0.0") == 0x000000FF, "a mask is read the same way");
+    check(ip_parse("") == 0 && ip_parse("10.1.2") == 0 && ip_parse("10.1.2.300") == 0, "a malformed address reads as none");
+    check(ip_table_has(table, 0x070CA8C0), "an address listed in the table is found");
+    check(!ip_table_has(table, 0x0A64640A), "the spoofed adapter address is missing from the real table");
+
+    ULONG size = 0;
+    check(ip_table_single(nullptr, &size, 0x0A64640A, 0x000000FF, 77) == ERROR_INSUFFICIENT_BUFFER,
+          "asking for the size of the spoofed table reports it like Windows does");
+    check(size == sizeof(DWORD) + sizeof(MIB_IPADDRROW), "the spoofed table holds one row");
+
+    ULONG tight = 4;
+    check(ip_table_single(table, &tight, 0x0A64640A, 0x000000FF, 77) == ERROR_INSUFFICIENT_BUFFER,
+          "a buffer too small for the spoofed table is refused");
+    check(tight == size, "a refused buffer is told the size it needs");
+
+    ULONG room = sizeof(buf);
+    check(ip_table_single(table, &room, 0x0A64640A, 0x000000FF, 77) == NO_ERROR, "the spoofed table is written");
+    check(table->dwNumEntries == 1 && table->table[0].dwAddr == 0x0A64640A, "the game sees only the spoofed address");
+    check(table->table[0].dwMask == 0x000000FF && table->table[0].dwIndex == 77, "the spoofed row keeps the adapter mask and index");
+    check(ip_table_has(table, 0x0A64640A), "the spoofed address is now in the table");
+    check(room == size, "the written size matches one row");
+}
+
+static void test_gd_steps() {
+    std::vector<int> ids = {-1, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, -1, -1, -1, -1, -1, -1, -1, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, -1};
+    check(gd_step_table(ids) == 2, "the boot steps are found where the run of ids 10 to 18 starts");
+    check(gd_title_step(ids) == 22, "the title step is the id 24 that follows the boot run");
+    auto no_title = ids;
+    no_title[22] = -1;
+    check(gd_step_table(no_title) == gd_no_table, "a boot run without the title steps after it is not the step table");
+    auto gap = ids;
+    gap[6] = -1;
+    check(gd_step_table(gap) == gd_no_table, "a broken boot run is not the step table");
+    auto twice = ids;
+    twice.insert(twice.end(), ids.begin(), ids.end());
+    check(gd_step_table(twice) == gd_no_table, "two candidate tables are refused");
+    std::vector<int> distant = {10, 11, 12, 13, 14, 15, 16, 17, 18};
+    distant.resize(distant.size() + 40, -1);
+    distant.insert(distant.end(), {20, 21, 22, 23, 24});
+    check(gd_step_table(distant) == gd_no_table, "title steps far from the boot run are not part of the table");
+    check(gd_step_table(std::vector<int>()) == gd_no_table, "an empty section has no step table");
+    std::vector<int> scenes = {-1, 1, 2, 3, 4, 5, -1, 1, 2, 3, 4, 5, 6, 7, -1};
+    check(gd_scene_table(scenes) == 1, "the game's five top-level scenes are found, apart from longer step tables");
+    auto two_scenes = scenes;
+    two_scenes.insert(two_scenes.end(), {1, 2, 3, 4, 5, -1});
+    check(gd_scene_table(two_scenes) == gd_no_table, "two candidate scene tables are refused");
+    check(gd_scene_table({1, 2, 3, 4, 5}) == gd_no_table, "a scene run at the end of the section is not trusted");
+    check(gd_scene_table(ids) == gd_no_table, "the boot step table is not the scene table");
+
+    const int64_t f = 10000000;
+    check(!gd_present_due(f + f / 25, f, f), "a frame 40 ms after the last shown one is dropped while booting");
+    check(gd_present_due(f + f / 20, f, f), "a frame 50 ms after the last shown one is shown");
+    check(gd_present_due(f, 0, f), "the first frame of boot is shown");
+
+    check(gd_keep_stepping(1, 1, 0, f), "a step still running is stepped again in the same frame");
+    check(!gd_keep_stepping(0, 1, 0, f), "a finished step is not stepped again");
+    check(!gd_keep_stepping(0x100000000ull, 1, 0, f), "only the low 32 bits say whether a step is still running");
+    check(!gd_keep_stepping(1, 1000, 0, f), "a step is stepped at most 1000 times a frame");
+    check(!gd_keep_stepping(1, 5, f / 125, f), "a frame spends at most 8 ms stepping");
+    check(gd_keep_stepping(1, 5, f / 125 - 1, f), "a frame keeps stepping under 8 ms");
+
+    check(gd_skipped_at_boot(22) && gd_skipped_at_boot(23), "the warning and opening steps, hidden behind the loading screen, are skipped while booting");
+    check(!gd_skipped_at_boot(20) && !gd_skipped_at_boot(21) && !gd_skipped_at_boot(24) && !gd_skipped_at_boot(18), "every other boot step still runs");
+
+    check(!gd_title_shown(1, 0, 0, f) && !gd_title_shown(1, 1, f, f), "the loading screen stays up while the title loads and its wipe plays");
+    check(gd_title_shown(1, 2, f / 10, f), "the loading screen closes once the title wipe has finished");
+    check(gd_title_shown(0, 0, 0, f), "the loading screen closes if the title step ends early");
+    check(gd_title_repeat(3, 4, 1), "the title wipe plays its frames back to back behind the loading screen");
+    check(!gd_title_repeat(0, 0, 0), "a title still loading its movie runs once per frame, so the title keeps its full time on screen");
+    check(!gd_title_repeat(25, 26, 2), "once the wipe is done the title runs at its own pace");
+    check(gd_backup_notice(1) && gd_backup_notice(2) && gd_backup_notice(7), "after a backup RAM clear the loading screen closes so the operator reads the game's notice");
+    check(!gd_backup_notice(0) && !gd_backup_notice(3) && !gd_backup_notice(4) && !gd_backup_notice(5) && !gd_backup_notice(6), "a normal boot keeps the loading screen up through the backup RAM check");
+    check(gd_title_shown(0x100000000ull, 0, 0, f), "only the low 32 bits say whether the title step is still running");
+    check(!gd_title_shown(1, 1, 5 * f, f) && gd_title_shown(1, 1, 5 * f + 1, f), "the loading screen never waits more than 5 s on the title");
+    check(gd_ends_boot(25) && gd_ends_boot(30) && gd_ends_boot(51) && gd_ends_boot(70), "any step off the way to the title, like the attract demo, ends the boot");
+    bool on_path = true;
+    for (int id = 10; id <= 18; id++) on_path &= !gd_ends_boot(id);
+    for (int id = 20; id <= 24; id++) on_path &= !gd_ends_boot(id);
+    check(on_path, "the boot and title steps keep the boot going");
+    check(!gd_boot_overdue(119.9) && gd_boot_overdue(120.1), "a boot still going after two minutes is ended so the game runs as it normally would");
+    check(gd_test_gate(21) && !gd_test_gate(20) && !gd_test_gate(22) && !gd_test_gate(18), "the step that opens the test menu when TEST is held is the one watched for it");
+    check(gd_bank_pause(false, false, false) && gd_bank_pause(false, true, false) && gd_bank_pause(false, false, true), "after the boot the sound loader keeps its own pauses");
+    check(!gd_bank_pause(true, true, false), "while booting the sound loader reads its next chunk without pausing");
+    check(!gd_bank_pause(true, false, true), "while booting the sound loader steps past finished files without pausing");
+    check(gd_bank_pause(true, false, false), "with nothing to read the sound loader still rests while booting");
+}
+
+static void test_gd_read_ahead() {
+    const std::wstring root = L"C:\\Games\\Guitar";
+    const uint64_t mb = 1 << 20;
+    ReadLog log(root, 0, 100 * mb);
+    log.on_open(reinterpret_cast<void *>(1), root + L"\\data\\font\\a.ttc");
+    log.on_open(reinterpret_cast<void *>(2), root + L"\\data\\afp\\b.ifs");
+    log.on_read(reinterpret_cast<void *>(2), 3 * mb);
+    log.on_read(reinterpret_cast<void *>(1), mb / 2);
+    log.on_read(reinterpret_cast<void *>(1), mb);
+    log.on_read(reinterpret_cast<void *>(9), 50 * mb);
+    log.on_open(reinterpret_cast<void *>(3), L"C:\\Users\\someone\\big.bin");
+    log.on_read(reinterpret_cast<void *>(3), 50 * mb);
+    log.on_open(reinterpret_cast<void *>(2), root + L"\\data\\afp\\c.ifs");
+    log.on_read(reinterpret_cast<void *>(2), 2 * mb);
+    log.on_open(reinterpret_cast<void *>(4), root + L"\\DATA\\AFP\\B.IFS");
+    log.on_read(reinterpret_cast<void *>(4), mb);
+    log.on_open(reinterpret_cast<void *>(5), root + L"\\data\\tiny.xml");
+    log.on_read(reinterpret_cast<void *>(5), 1000);
+    auto all = parse_read_ahead(format_read_ahead(log.entries()), root, 0, 100 * mb);
+    check(all.size() == 4, "every game file the boot read is remembered once");
+    check(all.size() == 4 && all[0].rel_path == L"data\\afp\\b.ifs" && all[1].rel_path == L"data\\font\\a.ttc" &&
+              all[2].rel_path == L"data\\afp\\c.ifs" && all[3].rel_path == L"data\\tiny.xml",
+          "files are read ahead in the order the game first read them");
+    check(all.size() == 4 && all[0].bytes == 4 * mb && all[1].bytes == mb + mb / 2 && all[2].bytes == 2 * mb,
+          "the bytes read through every handle of a file add up, and a reused handle counts for its new file");
+    auto big = parse_read_ahead(format_read_ahead(log.entries()), root, mb, 100 * mb);
+    check(big.size() == 3, "files under the size floor are not worth reading ahead");
+    auto budget = parse_read_ahead(format_read_ahead(log.entries()), root, 0, 5 * mb);
+    check(budget.size() == 2, "reading ahead stops once the byte budget is spent");
+    log.finish();
+    log.on_open(reinterpret_cast<void *>(6), root + L"\\data\\late.ifs");
+    log.on_read(reinterpret_cast<void *>(6), 10 * mb);
+    check(parse_read_ahead(format_read_ahead(log.entries()), root, 0, 100 * mb).size() == 4, "reads after the boot are not remembered");
+}
+
+static void test_gd_afp() {
+    check(afp_key("/data/product/afp/AFP_Common_10.ifs") == "afp_common_10.ifs", "an archive is known by its lower-case file name");
+    check(afp_key("afp_title.ifs") == "afp_title.ifs" && afp_key(nullptr).empty(), "names without folders work and no name is empty");
+    check(afp_key("C:\\x\\Y.IFS") == "y.ifs", "backslash paths are named the same way");
+
+    char a[4], b[4], c[4], d[4];
+    AfpStore store;
+    store.add("a.ifs", 10);
+    store.add("b.ifs", 20);
+    store.add("c.ifs", 30);
+    int i = store.next();
+    check(i == 0 && store.key(0) == "a.ifs" && store.size(0) == 10, "archives are read in the order they were listed");
+    store.done(i, a);
+    check(store.take("a.ifs", 10) == a, "an archive read ahead is handed to the game");
+    check(store.handed(a) && store.consume(a) && !store.consume(a), "the game's read of a handed archive is skipped exactly once");
+    check(!store.handed(a), "a consumed archive is no longer treated as handed");
+    check(store.take("a.ifs", 10) == nullptr, "an archive is handed over only once");
+    check(store.take("b.ifs", 20) == nullptr, "an archive nobody started reading is left to the game");
+    i = store.next();
+    check(i == 2, "an archive the game already read itself is never read again");
+    store.done(i, c);
+    check(store.take("c.ifs", 31) == nullptr, "an archive whose size changed is left to the game");
+    check(store.take("zzz.ifs", 30) == nullptr && store.take("", 30) == nullptr, "unknown archives are left to the game");
+    auto left = store.leftovers();
+    check(left.size() == 1 && left[0] == c, "archives read ahead but never taken are returned for freeing");
+    check(store.leftovers().empty(), "leftovers are returned only once");
+
+    AfpStore slow;
+    slow.add("d.ifs", 40);
+    slow.add("e.ifs", 50);
+    int got = slow.next();
+    std::thread worker([&] {
+        Sleep(60);
+        slow.done(got, d);
+    });
+    DWORD t0 = GetTickCount();
+    void *taken = slow.take("d.ifs", 40);
+    DWORD waited = GetTickCount() - t0;
+    worker.join();
+    check(taken == d && waited >= 30, "the game waits for an archive that is being read instead of reading it twice");
+    int e = slow.next();
+    slow.done(e, nullptr);
+    check(slow.take("e.ifs", 50) == nullptr, "an archive that failed to read is left to the game");
+
+    AfpStore stopped;
+    stopped.add("f.ifs", 1);
+    stopped.stop();
+    check(stopped.next() == -1, "stopping leaves queued archives unread");
+    check(stopped.take("f.ifs", 1) == nullptr, "a stopped store hands nothing over");
+
+    AfpStore late;
+    late.add("g.ifs", 7);
+    late.add("h.ifs", 8);
+    int g = late.next(), h = late.next();
+    check(late.done(g, a), "an archive read before the store stops is kept");
+    late.stop();
+    check(late.take("g.ifs", 7) == nullptr, "an archive already read is not handed over once the store stops");
+    check(!late.done(h, b), "an archive that finishes reading after the store stops is given back to its reader to free");
+    check(late.take("h.ifs", 8) == nullptr, "an archive that finished after the stop is never handed over");
+    auto rest = late.leftovers();
+    check(rest.size() == 1 && rest[0] == a, "the archive read before the stop is still returned for freeing");
+
+    AfpStore waiting;
+    waiting.add("i.ifs", 9);
+    int wi = waiting.next();
+    void *waited_for = d;
+    std::thread stopper([&] {
+        Sleep(40);
+        waiting.stop();
+    });
+    waited_for = waiting.take("i.ifs", 9);
+    stopper.join();
+    check(waited_for == nullptr, "the game stops waiting for an archive when the store stops");
+    check(!waiting.done(wi, c), "the archive the game stopped waiting for is freed by its reader");
+}
+
+static void test_rect_copy() {
+    const int w = 16, h = 8;
+    const size_t sp = w * 4 + 12, dp = w * 4 + 36;
+    std::vector<uint8_t> src(sp * h), dst(dp * h, 0xEE);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w * 4; x++) src[y * sp + x] = uint8_t(y * 31 + x);
+    auto px = [&](const std::vector<uint8_t> &b, size_t pitch, int x, int y) { return b[y * pitch + x * 4] | b[y * pitch + x * 4 + 3] << 24; };
+    size_t n = copy_rects(src.data(), sp, dst.data(), dp, w, h, {{2, 1, 3, 2}, {10, 5, 4, 3}});
+    check(n == 2, "every glyph rectangle is copied");
+    bool inside = true, outside = true;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            bool in = (x >= 2 && x < 5 && y >= 1 && y < 3) || (x >= 10 && x < 14 && y >= 5 && y < 8);
+            if (in) inside &= px(dst, dp, x, y) == px(src, sp, x, y);
+            else outside &= dst[y * dp + x * 4] == 0xEE && dst[y * dp + x * 4 + 3] == 0xEE;
+        }
+    check(inside, "the glyph pixels reach the texture at the same place");
+    check(outside, "pixels outside the glyphs are left as they were");
+    check(dst[0 * dp + w * 4] == 0xEE, "the padding past the texture width is not touched");
+    std::vector<uint8_t> clip(dp * h, 0xEE);
+    size_t c = copy_rects(src.data(), sp, clip.data(), dp, w, h, {{14, 6, 5, 5}, {-3, -3, 2, 2}, {20, 1, 2, 2}, {1, 1, 0, 4}});
+    check(c == 1, "rectangles are clipped to the texture and empty ones are skipped");
+    check(px(clip, dp, 15, 7) == px(src, sp, 15, 7) && clip[(h - 1) * dp + w * 4] == 0xEE, "a clipped rectangle stops at the texture edge");
+    check(copy_rects(src.data(), sp, dst.data(), dp, w, h, {}) == 0, "nothing to copy copies nothing");
+
+    std::vector<uint8_t> shadow(sp * h, 0);
+    for (int y = 1; y < 3; y++)
+        for (int x = 2; x < 5; x++) shadow[y * sp + x * 4 + 1] = 0x7F;
+    check(pixels_outside(shadow.data(), sp, w, h, {{2, 1, 3, 2}}) == 0, "glyphs drawn only inside their rectangles are all carried over");
+    shadow[6 * sp + 9 * 4 + 3] = 0x10;
+    shadow[0 * sp + 0 * 4] = 0x01;
+    shadow[0 * sp + w * 4] = 0x55;
+    check(pixels_outside(shadow.data(), sp, w, h, {{2, 1, 3, 2}}) == 2, "pixels drawn outside every glyph rectangle are counted, padding past the width is not");
+    check(pixels_outside(shadow.data(), sp, w, h, {{2, 1, 3, 2}, {9, 6, 1, 1}, {0, 0, 1, 1}}) == 0, "a pixel inside any rectangle is not counted");
+
+    std::vector<uint8_t> shade0(sp * h, 0x11), shade1(sp * h, 0x22), tex0(dp * h, 0), tex1(dp * h, 0);
+    int t0 = 0, t1 = 1;
+    ShadowAtlas two[2];
+    two[0] = {&t0, shade0.data(), sp, w, h, {{0, 0, 2, 2}}};
+    two[1] = {&t1, shade1.data(), sp, w, h, {{1, 1, 2, 2}, {5, 5, 1, 1}}};
+    int locks0 = 0, unlocks1 = 0, fail_unlock = 1, fail_lock = 0;
+    auto lock = [&](void *t, uint8_t *&bits, size_t &pitch) {
+        if (t == &t0) locks0++;
+        if (t == &t1 && fail_lock) return false;
+        bits = t == &t0 ? tex0.data() : tex1.data();
+        pitch = dp;
+        return true;
+    };
+    auto unlock = [&](void *t) {
+        if (t != &t1) return true;
+        unlocks1++;
+        return !fail_unlock;
+    };
+    size_t failed = send_atlases(two, 2, lock, unlock);
+    check(failed == 1 && two[0].sent && two[0].placed == 1 && !two[1].sent, "a text texture that fails to close is retried, not counted as sent");
+    fail_unlock = 0;
+    fail_lock = 1;
+    failed = send_atlases(two, 2, lock, unlock);
+    check(failed == 1 && !two[1].sent && locks0 == 1, "a text texture that fails to open is retried and the one already sent is left alone");
+    fail_lock = 0;
+    tex1.assign(dp * h, 0);
+    failed = send_atlases(two, 2, lock, unlock);
+    check(failed == 0 && two[1].sent && two[1].placed == 2 && locks0 == 1 && tex1[1 * dp + 4] == 0x22 && tex1[5 * dp + 20] == 0x22 && tex1[0] == 0,
+          "the retried text texture gets all its glyphs");
+}
+
+static void test_gd_pack() {
+    std::vector<AtlasItem> placed;
+    int x = -1, y = -1;
+    check(gd_pack_ref(64, 64, nullptr, 0, 10, 10, x, y) == 0 && x == 0 && y == 0, "the first glyph goes to the top left corner");
+    placed.push_back({0, 0, 0, 10, 10});
+    check(gd_pack_ref(64, 64, placed.data(), 1, 10, 10, x, y) == 0 && x == 11 && y == 0, "the next glyph goes right of it with a one pixel gap");
+    check(gd_pack_ref(64, 10, placed.data(), 1, 10, 10, x, y) == 1, "a glyph taller than the space left is refused");
+
+    uint32_t seed = 12345;
+    auto rnd = [&](int lo, int hi) {
+        seed = seed * 1664525u + 1013904223u;
+        return lo + int((seed >> 8) % uint32_t(hi - lo + 1));
+    };
+    bool same = true;
+    int placed_total = 0, middle_inserts = 0;
+    for (int round = 0; round < 6 && same; round++) {
+        int tw = round % 2 ? 1024 : 300, th = round % 2 ? 512 : 260;
+        std::vector<AtlasItem> items;
+        GdPacker fast;
+        for (int i = 0; i < 4000 && same; i++) {
+            int w = rnd(1, round < 4 ? 40 : 120), h = rnd(1, round < 4 ? 40 : 90);
+            int rx = -7, ry = -7, fx = -9, fy = -9;
+            int rr = gd_pack_ref(tw, th, items.data(), int(items.size()), w, h, rx, ry);
+            int fr = fast.pack(tw, th, items.data(), int(items.size()), w, h, fx, fy);
+            if (rr != fr || (rr == 0 && (rx != fx || ry != fy))) {
+                same = false;
+                std::printf("pack differs at %d: ref %d (%d,%d) fast %d (%d,%d) for %dx%d\n", i, rr, rx, ry, fr, fx, fy, w, h);
+            }
+            if (rr == 0) {
+                AtlasItem it{uint32_t(i), rx, ry, w, h};
+                auto at = round < 2 ? items.end() : std::lower_bound(items.begin(), items.end(), it, [](const AtlasItem &a, const AtlasItem &b) {
+                    return a.y != b.y ? a.y < b.y : a.x < b.x;
+                });
+                if (at != items.end()) middle_inserts++;
+                items.insert(at, it);
+                placed_total++;
+            }
+            if (round == 5 && i == 2000) items.resize(items.size() / 3);
+        }
+    }
+    check(same, "the fast packer places every glyph exactly where the game's own packer would");
+    check(placed_total > 3000, "the comparison covered thousands of glyphs");
+    check(middle_inserts > 20, "glyphs that fill gaps in earlier rows were part of the comparison");
+
+    bool odd = true;
+    for (int t = 0; t < 300 && odd; t++) {
+        std::vector<AtlasItem> items;
+        int n = rnd(0, 60);
+        for (int i = 0; i < n; i++) items.push_back({0, rnd(-5, 200), rnd(-5, 200), rnd(0, 50), rnd(0, 50)});
+        GdPacker fast;
+        int tw = rnd(3, 260), th = rnd(1, 260), w = rnd(0, std::min(60, tw - 2)), h = rnd(0, 60);
+        int rx = -7, ry = -7, fx = -9, fy = -9;
+        int rr = gd_pack_ref(tw, th, items.data(), n, w, h, rx, ry);
+        int fr = fast.pack(tw, th, items.data(), n, w, h, fx, fy);
+        odd = rr == fr && (rr != 0 || (rx == fx && ry == fy));
+    }
+    check(odd, "the fast packer agrees with the game's packer on arbitrary layouts");
+}
+
+static uint8_t lzss_ring[0x1000];
+
+static uint64_t lzss_game(uint8_t *dst, const uint8_t *src, int cap) {
+    uint32_t u = uint32_t(src[0]) << 24 | uint32_t(src[1]) << 16 | uint32_t(src[2]) << 8 | src[3];
+    uint32_t c = uint32_t(src[4]) << 24 | uint32_t(src[5]) << 16 | uint32_t(src[6]) << 8 | src[7];
+    if (int(u) > cap) return 0xffffffff;
+    const uint8_t *in = src + 8;
+    if (c == 0) {
+        std::memcpy(dst, in, u);
+        return 0;
+    }
+    std::memset(lzss_ring, 0, sizeof(lzss_ring));
+    const uint8_t *end = in + c;
+    uint8_t *out = dst, *out_end = dst + u;
+    uint32_t flags = 0, r = 0xfee;
+    for (;;) {
+        flags >>= 1;
+        if (!(flags & 0x100)) {
+            if (in >= end) return 0;
+            flags = *in++ | 0xff00;
+        }
+        if (flags & 1) {
+            if (in >= end) return 0;
+            uint8_t b = *in;
+            if (out >= out_end) return 0xffffffff;
+            *out++ = b;
+            lzss_ring[r] = b;
+            r = (r + 1) & 0xfff;
+            in++;
+            continue;
+        }
+        if (in >= end - 1) return 0;
+        int left = (in[1] & 0xf) + 2;
+        uint32_t pos = (in[1] & 0xf0) << 4 | in[0];
+        if (out >= out_end - left) return 0xffffffff;
+        do {
+            uint8_t b = lzss_ring[pos];
+            pos = (pos + 1) & 0xfff;
+            *out++ = b;
+            lzss_ring[r] = b;
+            r = (r + 1) & 0xfff;
+        } while (--left >= 0);
+        in += 2;
+    }
+}
+
+static std::vector<uint8_t> lzss_pack(const std::vector<uint8_t> &data, uint32_t seed) {
+    std::vector<uint8_t> body;
+    size_t i = 0;
+    while (i < data.size()) {
+        size_t flag_at = body.size();
+        body.push_back(0);
+        for (int bit = 0; bit < 8 && i < data.size(); bit++) {
+            size_t best = 0, best_d = 0;
+            size_t lo = i > 4096 ? i - 4096 : 0;
+            seed = seed * 1103515245u + 12345u;
+            size_t from = (seed >> 16) % 4 == 0 && i > 600 ? i - 600 : lo;
+            for (size_t j = i; j-- > from;) {
+                size_t n = 0;
+                while (n < 18 && i + n < data.size() && data[j + n] == data[i + n]) n++;
+                if (n > best) {
+                    best = n;
+                    best_d = i - j;
+                    if (n == 18) break;
+                }
+            }
+            if (best >= 3) {
+                uint32_t pos = uint32_t(0xfee + i - best_d) & 0xfff;
+                body.push_back(uint8_t(pos));
+                body.push_back(uint8_t((pos >> 4) & 0xf0 | (best - 3)));
+                i += best;
+            } else {
+                body[flag_at] |= uint8_t(1 << bit);
+                body.push_back(data[i++]);
+            }
+        }
+    }
+    std::vector<uint8_t> out(8);
+    uint32_t u = uint32_t(data.size()), c = uint32_t(body.size());
+    for (int k = 0; k < 4; k++) {
+        out[k] = uint8_t(u >> (24 - 8 * k));
+        out[4 + k] = uint8_t(c >> (24 - 8 * k));
+    }
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+static void put_be(std::vector<uint8_t> &v, size_t at, uint32_t x) {
+    for (int k = 0; k < 4; k++) v[at + k] = uint8_t(x >> (24 - 8 * k));
+}
+
+static bool lzss_same(const std::vector<uint8_t> &packed, int cap, size_t room) {
+    std::vector<uint8_t> a(room + 64, 0xA5), b(room + 64, 0xA5);
+    uint64_t ra = lzss_game(a.data(), packed.data(), cap);
+    uint64_t rb = gd_lzss_decode(b.data(), packed.data(), cap);
+    return ra == rb && a == b;
+}
+
+static void test_gd_lzss() {
+    std::vector<uint8_t> text;
+    const char *words[] = {"gitadora ", "guitar ", "drum ", "galaxy ", "wave ", "delta ", "\x00\x00\x00\x00", "\xff\xfe"};
+    uint32_t seed = 99;
+    while (text.size() < 120000) {
+        seed = seed * 1664525u + 1013904223u;
+        const char *w = words[(seed >> 20) % 8];
+        size_t n = (seed >> 20) % 8 == 6 ? 4 : (seed >> 20) % 8 == 7 ? 2 : std::strlen(w);
+        text.insert(text.end(), w, w + n);
+        if ((seed >> 12) % 7 == 0) text.push_back(uint8_t(seed >> 3));
+        if ((seed >> 9) % 97 == 0) text.insert(text.end(), size_t((seed >> 4) % 300), uint8_t(seed));
+    }
+    auto packed = lzss_pack(text, 7);
+    std::vector<uint8_t> out(text.size(), 0);
+    check(gd_lzss_decode(out.data(), packed.data(), int(text.size())) == 0 && out == text, "a compressed texture unpacks to exactly its original bytes");
+    check(packed.size() < text.size() / 2, "the sample is really compressed, with long and overlapping matches");
+    check(lzss_same(packed, int(text.size()), text.size()), "the fast decoder writes the same bytes and returns the same result as the game's decoder");
+
+    std::vector<uint8_t> raw(8 + 40);
+    put_be(raw, 0, 40);
+    put_be(raw, 4, 0);
+    for (int k = 0; k < 40; k++) raw[8 + k] = uint8_t(k * 7);
+    check(lzss_same(raw, 40, 40), "an uncompressed entry is copied as is");
+    check(lzss_same(raw, 39, 40) && gd_lzss_decode(out.data(), raw.data(), 39) == 0xffffffff, "an entry larger than the buffer is refused");
+    std::vector<uint8_t> huge(8 + 16, 0x5A);
+    put_be(huge, 0, 0x80000010u);
+    put_be(huge, 4, 0);
+    std::vector<uint8_t> untouched(64, 0x33);
+    check(gd_lzss_decode(untouched.data(), huge.data(), 64) == 0 && untouched == std::vector<uint8_t>(64, 0x33), "a damaged uncompressed entry whose size reads as negative copies nothing, like the game");
+
+    std::vector<uint8_t> zeros(8 + 3);
+    put_be(zeros, 0, 18);
+    put_be(zeros, 4, 3);
+    zeros[8] = 0x00;
+    zeros[9] = 0x10;
+    zeros[10] = 0x0f;
+    check(lzss_same(zeros, 18, 18), "a match that reaches before the start reads zeros like the game's empty window");
+
+    std::vector<uint8_t> big(10000);
+    for (size_t k = 0; k < big.size(); k++) big[k] = uint8_t((k * 2654435761u) >> 13);
+    auto spread = lzss_pack(big, 3);
+    check(lzss_same(spread, int(big.size()), big.size()), "matches across the whole 4 KB window decode the same");
+    check(lzss_same(spread, int(big.size()) + 5000, big.size() + 5000), "a buffer bigger than the entry is left alone past the end");
+    auto shorter = spread;
+    put_be(shorter, 0, 5000);
+    check(lzss_same(shorter, 5000, 5000) && gd_lzss_decode(out.data(), shorter.data(), 5000) == 0xffffffff, "data that runs past the stated size is refused at the same byte");
+    auto cut = spread;
+    put_be(cut, 4, uint32_t(spread.size() - 8) / 2);
+    check(lzss_same(cut, int(big.size()), big.size()), "a truncated stream stops at the same byte");
+
+    bool garbage = true;
+    for (int t = 0; t < 3000 && garbage; t++) {
+        seed = seed * 1664525u + 1013904223u;
+        size_t c = 1 + (seed >> 8) % 600;
+        uint32_t u = (seed >> 4) % 5 == 0 ? uint32_t((seed >> 10) % 64) : uint32_t((seed >> 10) % 9000);
+        std::vector<uint8_t> v(8 + c);
+        put_be(v, 0, u);
+        put_be(v, 4, uint32_t(c));
+        for (size_t k = 0; k < c; k++) {
+            seed = seed * 1664525u + 1013904223u;
+            v[8 + k] = uint8_t(seed >> 24);
+        }
+        int cap = int(u) + int((seed >> 3) % 3) - 1;
+        garbage = lzss_same(v, cap, u + 2);
+        if (!garbage) std::printf("lzss differs on random stream %d (u=%u c=%zu cap=%d)\n", t, u, c, cap);
+    }
+    check(garbage, "the fast decoder agrees with the game's decoder on arbitrary streams");
+}
+
+static std::vector<uint8_t> lzss_stream(uint32_t &seed, uint32_t size, uint32_t comp, int tokens, int dist_max) {
+    auto rnd = [&](uint32_t n) {
+        seed = seed * 1664525u + 1013904223u;
+        return n ? (seed >> 8) % n : 0;
+    };
+    std::vector<uint8_t> body;
+    int left = tokens;
+    while (left > 0) {
+        uint8_t flags = uint8_t(rnd(4) == 0 ? 0xFF : rnd(4) == 0 ? 0 : rnd(256));
+        body.push_back(flags);
+        for (int b = 0; b < 8 && left > 0; b++, left--) {
+            if (flags >> b & 1) {
+                body.push_back(uint8_t(rnd(3) ? rnd(8) : rnd(256)));
+            } else {
+                uint32_t pos = rnd(uint32_t(dist_max));
+                uint32_t len = rnd(16);
+                body.push_back(uint8_t(pos & 0xFF));
+                body.push_back(uint8_t((pos >> 4 & 0xF0) | len));
+            }
+        }
+    }
+    if (comp == ~0u) comp = uint32_t(body.size());
+    std::vector<uint8_t> out = {uint8_t(size >> 24), uint8_t(size >> 16), uint8_t(size >> 8), uint8_t(size),
+                                uint8_t(comp >> 24), uint8_t(comp >> 16), uint8_t(comp >> 8), uint8_t(comp)};
+    out.insert(out.end(), body.begin(), body.end());
+    out.resize(out.size() + 64, 0xCD);
+    return out;
+}
+
+static bool lzss_agrees(const std::vector<uint8_t> &in, int cap, size_t room) {
+    std::vector<uint8_t> a(room + 64, 0x5A), b(room + 64, 0x5A);
+    uint64_t ra = lzss_game(a.data(), in.data(), cap);
+    uint64_t rb = gd_lzss_decode(b.data(), in.data(), cap);
+    if (ra != rb || a != b) {
+        size_t at = 0;
+        while (at < a.size() && a[at] == b[at]) at++;
+        std::printf("lzss differs: ref %llx fast %llx, first byte difference at %zu\n", (unsigned long long)ra, (unsigned long long)rb, at);
+        return false;
+    }
+    return true;
+}
+
+static void test_gd_lzss_tokens() {
+    std::vector<uint8_t> raw = {0, 0, 0, 5, 0, 0, 0, 0, 'h', 'e', 'l', 'l', 'o'};
+    std::vector<uint8_t> out(8, 0);
+    check(gd_lzss_decode(out.data(), raw.data(), 8) == 0 && std::memcmp(out.data(), "hello", 5) == 0, "a stored block is copied as is");
+    check(gd_lzss_decode(out.data(), raw.data(), 4) == 0xFFFFFFFFu, "a block larger than the buffer is refused like the game does");
+
+    std::vector<uint8_t> run = {0, 0, 0, 9, 0, 0, 0, 4, 0x01, 'a', 0xEE, 0xF5};
+    std::vector<uint8_t> got(16, 0x77);
+    uint64_t r = gd_lzss_decode(got.data(), run.data(), 16);
+    check(r == 0 && got[0] == 'a', "a literal is written first");
+    check(std::vector<uint8_t>(got.begin() + 1, got.begin() + 9) == std::vector<uint8_t>(8, 'a') && got[9] == 0x77, "a match one byte back repeats the last byte");
+
+    uint32_t seed = 7;
+    bool same = true;
+    int cases = 0;
+    for (int t = 0; t < 4000 && same; t++) {
+        int tokens = int(1 + (t % 7 == 0 ? 6000 : t % 300));
+        int dist = t % 3 == 0 ? 4096 : t % 3 == 1 ? 64 : 4080;
+        uint32_t size = uint32_t(t % 5 == 0 ? tokens * 18 : t % 5 == 1 ? tokens * 6 : t % 5 == 2 ? tokens : tokens * 18 + 4000);
+        uint32_t comp = t % 11 == 0 ? uint32_t(tokens) : ~0u;
+        auto in = lzss_stream(seed, size, comp, tokens, dist);
+        int cap = t % 13 == 0 ? int(size) - 1 : int(size);
+        same = lzss_agrees(in, cap, size_t(std::max<int>(cap, int(size))));
+        cases++;
+    }
+    check(same, "the fast decoder writes the same bytes and returns the same result as the game's decoder");
+    check(cases == 4000, "the comparison covered thousands of streams");
+
+    bool tail = true;
+    for (uint32_t size = 0; size < 40 && tail; size++)
+        for (uint32_t cut = 0; cut < 12 && tail; cut++) {
+            uint32_t s2 = seed;
+            auto in = lzss_stream(s2, size, cut, 20, 4096);
+            tail = lzss_agrees(in, int(size), size);
+            seed += 17;
+        }
+    check(tail, "truncated streams and full outputs stop exactly where the game's decoder stops");
 }
 
 static void test_game_kind() {
@@ -738,10 +1393,12 @@ static void test_game_kind() {
     check(game_kind_of(L"bm2dx.dll") == GameKind::Iidx, "the IIDX game DLL is recognised");
     check(game_kind_of(L"BM2DX.DLL") == GameKind::Iidx, "game DLL names match regardless of case");
     check(game_kind_of(L"C:\\Games\\x\\modules\\bm2dx.dll") == GameKind::Iidx, "a full module path is matched by its file name");
+    check(game_kind_of(L"gdxg.dll") == GameKind::Gitadora, "the Gitadora game DLL is recognised");
     check(game_kind_of(L"gamemdx.dll") == GameKind::Unknown, "a game spicefast does not know stays unknown");
     check(game_kind_of(nullptr) == GameKind::Unknown, "no name is unknown");
     check(std::wstring(game_model(GameKind::Vortex)) == L"KFC", "Vortex caches are keyed by its model");
     check(std::wstring(game_model(GameKind::Iidx)) == L"LDJ", "IIDX caches are keyed by its model");
+    check(std::wstring(game_model(GameKind::Gitadora)) == L"M32", "Gitadora caches are keyed by its model");
     std::wstring root = cache_root();
     check(!root.empty() && root.back() == L'\\', "the cache root is a folder path");
     std::wstring v = game_cache_dir(GameKind::Vortex), i = game_cache_dir(GameKind::Iidx);
@@ -768,6 +1425,10 @@ static void test_game_kind() {
     CloseHandle(f);
     check(game_in_folder(dir) == GameKind::Vortex, "a game DLL beside spice64.exe is recognised too");
     DeleteFileW((dir + L"\\soundvoltex.dll").c_str());
+    f = CreateFileW((dir + L"\\modules\\gdxg.dll").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    CloseHandle(f);
+    check(game_in_folder(dir) == GameKind::Gitadora, "a Gitadora data folder is recognised by modules\\gdxg.dll");
+    DeleteFileW((dir + L"\\modules\\gdxg.dll").c_str());
     RemoveDirectoryW((dir + L"\\modules").c_str());
     RemoveDirectoryW(dir.c_str());
 }
@@ -1109,6 +1770,90 @@ static void test_commit_decision() {
           "unlocked frames never run final validation");
 }
 
+static void test_xml_cache_rule() {
+    check(big_xml_dir("/data/product/xml/trbitem-info.xml") && 907182 >= big_xml_min_size("/data/product/xml/trbitem-info.xml"),
+          "GITADORA's 0.9 MB item list is parsed once and cached between boots");
+    check(4451368 >= big_xml_min_size("/data/product/xml/mdb_gw_delta.xml"), "GITADORA's music database stays cached");
+    check(200000 < big_xml_min_size("/data/product/xml/small.xml"), "GITADORA's small XML files are still read fresh");
+    check(900000 < big_xml_min_size("/data/others/music_db.xml") && big_xml_dir("data/others/music_db.xml"), "Vortex keeps caching only its XML files of 1 MB and up");
+    check(!big_xml_dir("/data/product/font/x.xml"), "XML files outside the data folders are never cached");
+}
+
+static void test_dc_fonts() {
+    {
+        HFONT real = CreateFontA(-20, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, "Arial");
+        LOGFONTA dirty, clean;
+        std::memset(&dirty, 0xCC, sizeof(dirty));
+        std::memset(&clean, 0x00, sizeof(clean));
+        bool a = read_logfont(real, dirty), b = read_logfont(real, clean);
+        check(a && b && std::memcmp(&dirty, &clean, sizeof(LOGFONTA)) == 0, "a font's description reads the same whatever was in memory before");
+        DcFonts known;
+        int hdc = 0;
+        FontFacts facts{};
+        facts.lf = clean;
+        known.selected(&hdc, real, &clean);
+        known.learn(&hdc, real, facts, known.generation());
+        const void *which = nullptr;
+        FontFacts out{};
+        known.selected(&hdc, real, &dirty);
+        check(known.find(&hdc, which, out), "selecting the same font again keeps its glyphs on the fast path");
+        DeleteObject(real);
+    }
+    DcFonts fonts;
+    int dc = 0, other_dc = 0, f1 = 0, f2 = 0, pen = 0;
+    FontFacts a{}, b{}, got{};
+    a.lf.lfHeight = 24;
+    a.id = {100, 7};
+    b.lf.lfHeight = 32;
+    b.id = {200, 8};
+    const void *font = nullptr;
+    fonts.selected(&dc, &f1, &a.lf);
+    check(!fonts.find(&dc, font, got), "a font the game just selected is looked up the slow way once");
+    fonts.learn(&dc, &f1, a, fonts.generation());
+    check(fonts.find(&dc, font, got) && font == &f1 && got.lf.lfHeight == 24 && got.id.size == 100,
+          "after that, glyphs on the DC skip asking Windows which font is selected");
+    fonts.learn(&other_dc, &f1, b, fonts.generation());
+    check(!fonts.find(&other_dc, font, got), "a DC whose font the game never set through its own calls is always looked up the slow way");
+    fonts.selected(&dc, &f2, &b.lf);
+    check(!fonts.find(&dc, font, got), "switching the DC to a new font is noticed at once");
+    fonts.learn(&dc, &f2, b, fonts.generation());
+    fonts.selected(&dc, &f1, &a.lf);
+    check(fonts.find(&dc, font, got) && font == &f1 && got.lf.lfHeight == 24, "switching back to a known font needs no lookup");
+    fonts.selected(&dc, &pen, nullptr);
+    check(fonts.find(&dc, font, got) && font == &f1, "selecting a pen or bitmap leaves the DC's font as it was");
+    fonts.object_deleted(&f1);
+    check(!fonts.find(&dc, font, got), "a deleted font is forgotten");
+    fonts.selected(&dc, &f1, &a.lf);
+    check(!fonts.find(&dc, font, got), "a new font that reuses a deleted font's handle is never mistaken for the old one");
+    fonts.learn(&dc, &f1, b, fonts.generation());
+    fonts.dc_deleted(&dc);
+    check(!fonts.find(&dc, font, got), "a new DC that reuses a deleted DC's handle starts the slow way");
+    fonts.selected(&dc, &f2, &b.lf);
+    check(fonts.find(&dc, font, got) && font == &f2, "a font known before is reused on a new DC");
+    fonts.fonts_changed();
+    check(!fonts.find(&dc, font, got), "installing fonts makes every font be looked up again");
+    auto before = fonts.generation();
+    fonts.fonts_changed();
+    fonts.learn(&dc, &f2, b, before);
+    check(!fonts.find(&dc, font, got), "a font looked up while fonts were being installed or removed is looked up again");
+    fonts.selected(&dc, &f1, &a.lf);
+    before = fonts.generation();
+    fonts.object_deleted(&f1);
+    fonts.selected(&dc, &f1, &a.lf);
+    fonts.learn(&dc, &f1, a, before);
+    check(!fonts.find(&dc, font, got), "a font looked up while the game deleted it is never remembered for the handle's next font");
+    fonts.learn(&dc, &f1, b, fonts.generation());
+    check(fonts.find(&dc, font, got) && got.lf.lfHeight == 32, "a lookup with nothing changed meanwhile is remembered");
+    fonts.selected(&dc, &f1, &a.lf);
+    check(!fonts.find(&dc, font, got), "a font handle that Windows freed and reused for another font is noticed when the game selects it");
+    fonts.learn(&dc, &f1, a, fonts.generation());
+    fonts.selected(&dc, &f1, &a.lf);
+    check(fonts.find(&dc, font, got) && got.lf.lfHeight == 24, "selecting the same font again keeps the fast path");
+    fonts.selected(&other_dc, &f1, &a.lf);
+    fonts.object_deleted(&other_dc);
+    check(!fonts.find(&other_dc, font, got), "a DC the game frees with DeleteObject is forgotten");
+}
+
 static void test_font_memo() {
     FontMemo memo;
     LOGFONTA a{}, b{};
@@ -1141,6 +1886,18 @@ static void test_font_memo() {
     check(memo.get(&h3, a, id, probe(400, 5)) && probes == 5 && id.size == 400, "font memo does not remember failures");
     memo.clear();
     check(memo.get(&h1, a, id, probe(500, 4)) && probes == 6 && id.size == 500, "a newly added font makes every font be probed again");
+    memo.forget(&h1);
+    check(memo.get(&h1, a, id, probe(600, 3)) && probes == 7 && id.size == 600, "a deleted font's handle is probed again when a new font reuses it");
+    int h4 = 0;
+    auto racing = [&](FontIdentity &got) {
+        probes++;
+        memo.clear();
+        got.size = 700;
+        got.check = 2;
+        return true;
+    };
+    check(memo.get(&h4, a, id, racing) && probes == 8 && id.size == 700, "a probe that raced a font change still answers the glyph that asked");
+    check(memo.get(&h4, a, id, probe(800, 1)) && probes == 9 && id.size == 800, "a probe that raced a font change is not remembered");
 }
 
 static std::mutex opened_lock;
@@ -1394,6 +2151,13 @@ static void test_font_prep() {
     record.seen(c.data(), uint32_t(c.size()));
     auto seen = record.calls();
     check(seen.size() == 2 && seen[0].size == a.size() && seen[0].hash == list[0].hash && seen[1].hash == list[1].hash, "each font the game registers is remembered in order");
+    FontPrep known;
+    known.expect(list);
+    known.provide(0, a, &fake_a, 3);
+    uint64_t known_hash = 0;
+    check(known.claim(a.data(), uint32_t(a.size()), &count, 0, &known_hash) == &fake_a && known_hash == list[0].hash, "a font handed its prepared copy comes with the hash already checked when it was prepared");
+    known.seen(a.data(), uint32_t(a.size()), 0x1234);
+    check(known.calls().size() == 1 && known.calls()[0].hash == 0x1234, "a font whose hash is already known is remembered without hashing it again");
 }
 
 static void test_sound_ids() {
@@ -1887,6 +2651,692 @@ static void test_glyph_outline_single_call() {
     check(all_ok, "single GetGlyphOutline call matches two-call cacheability and stored byte count across all formats");
 }
 
+static int sdk_scan(HKEY clsids, const std::string &clsid, std::string &found) {
+    std::string want = clsid;
+    CharLowerBuffA(want.data(), DWORD(want.size()));
+    char name[512];
+    for (DWORD i = 0; RegEnumKeyA(clsids, i, name, sizeof(name)) == ERROR_SUCCESS; i++) {
+        CharLowerBuffA(name, DWORD(std::strlen(name)));
+        if (want == name) {
+            found = name;
+            return asio_found;
+        }
+    }
+    return asio_missing;
+}
+
+static void test_asio_lookup() {
+    HKEY clsids = nullptr;
+    check(RegOpenKeyA(HKEY_CLASSES_ROOT, "clsid", &clsids) == ERROR_SUCCESS, "the COM class list opens");
+    if (!clsids) return;
+    char first[512] = {};
+    RegEnumKeyA(clsids, 0, first, sizeof(first));
+    char last[512] = {};
+    DWORD count = 0;
+    RegQueryInfoKeyA(clsids, nullptr, nullptr, nullptr, &count, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    if (count) RegEnumKeyA(clsids, count - 1, last, sizeof(last));
+    std::string upper = "{00021401-0000-0000-C000-000000000046}";
+    std::string lower = upper;
+    CharLowerBuffA(lower.data(), DWORD(lower.size()));
+    for (const std::string &clsid : {std::string(first), std::string(last), upper, lower, std::string("{A80362FF-CE76-4DD9-874A-704C57BF0D6A}"), std::string("{00000000-1111-2222-3333-444444444444}")}) {
+        std::string slow, fast_name;
+        int slow_result = sdk_scan(clsids, clsid, slow);
+        char name[512] = {};
+        std::string probe = clsid;
+        CharLowerBuffA(probe.data(), DWORD(probe.size()));
+        int fast = asio_lookup(clsids, probe.c_str(), name, sizeof(name));
+        char msg[200];
+        std::snprintf(msg, sizeof(msg), "the game finds the same ASIO driver class %s without walking every class", clsid.c_str());
+        check(fast == slow_result && (fast != asio_found || slow == name), msg);
+    }
+    char name[512] = {};
+    check(asio_lookup(clsids, "{00021401-0000-0000-c000-000000000046}\\inprocserver32", name, sizeof(name)) == asio_unsure, "a driver class naming a sub key falls back to the game's own search");
+    check(asio_lookup(clsids, "", name, sizeof(name)) == asio_unsure, "an empty driver class falls back to the game's own search");
+    check(asio_lookup(clsids, "{00021401-0000-0000-c000-000000000046} ", name, sizeof(name)) == asio_unsure, "a driver class with spaces falls back to the game's own search");
+    check(asio_lookup(clsids, "{00021401-0000-0000-c000-000000000046}", name, 8) == asio_unsure, "a name buffer too small for the class falls back to the game's own search");
+    RegCloseKey(clsids);
+}
+
+
+namespace drive_fake {
+int opens = 0, ioctls = 0, closes = 0;
+HANDLE next = reinterpret_cast<HANDLE>(0x40);
+DWORD open_error = 0;
+bool fail_open = false;
+std::string last_path;
+HANDLE WINAPI open(LPCSTR path, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE) {
+    opens++;
+    last_path = path;
+    if (fail_open) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    }
+    SetLastError(open_error);
+    return next;
+}
+BOOL WINAPI ioctl(HANDLE, DWORD code, LPVOID in, DWORD in_size, LPVOID out, DWORD out_size, LPDWORD got, LPOVERLAPPED) {
+    ioctls++;
+    auto o = static_cast<uint8_t *>(out);
+    DWORD n = out_size < 6 ? out_size : 6;
+    for (DWORD i = 0; i < n; i++) o[i] = uint8_t(code + i + ioctls + (in_size ? static_cast<uint8_t *>(in)[0] : 0));
+    *got = n;
+    SetLastError(ERROR_MORE_DATA);
+    return TRUE;
+}
+bool fail_close = false;
+BOOL WINAPI close(HANDLE) {
+    closes++;
+    if (fail_close) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    return TRUE;
+}
+void reset() {
+    opens = ioctls = closes = 0;
+    fail_open = false;
+    fail_close = false;
+    open_error = 0;
+}
+}
+
+static ThreadSnaps test_snaps;
+static HANDLE snaps_ready[2];
+static HANDLE snaps_go;
+static HANDLE snaps_done;
+static DWORD snaps_code = 99;
+
+static DWORD WINAPI snaps_alloc(void *) {
+    SetEvent(snaps_ready[0]);
+    WaitForSingleObject(snaps_go, INFINITE);
+    void *p = HeapAlloc(GetProcessHeap(), 0, 3 << 20);
+    HeapFree(GetProcessHeap(), 0, p);
+    return 0;
+}
+
+static DWORD snaps_walk_list(HANDLE h);
+
+static DWORD WINAPI snaps_walk(void *arg) {
+    snaps_code = snaps_walk_list(arg);
+    SetEvent(snaps_done);
+    return 0;
+}
+
+static DWORD snaps_walk_open(HANDLE h);
+
+static DWORD snaps_walk_list(HANDLE h) {
+    SetEvent(snaps_ready[1]);
+    WaitForSingleObject(snaps_go, INFINITE);
+    if (!test_snaps.open(h)) return 1;
+    return snaps_walk_open(h);
+}
+
+static DWORD WINAPI snaps_once(void *) {
+    HANDLE h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    DWORD r = test_snaps.open(h) ? snaps_walk_open(h) : 1;
+    CloseHandle(h);
+    return r;
+}
+
+static DWORD WINAPI snaps_hold(void *) {
+    HANDLE h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    test_snaps.open(h);
+    return 0;
+}
+
+static size_t snaps_opened = 0;
+static bool snaps_cycles = false, snaps_intact = false, snaps_again = false;
+
+static DWORD WINAPI snaps_crowd(void *) {
+    snaps_cycles = true;
+    for (int i = 0; i < 50; i++) {
+        HANDLE m = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        snaps_cycles = snaps_cycles && test_snaps.open(m) && snaps_walk_open(m) == 0;
+        CloseHandle(m);
+    }
+    HANDLE many[ThreadSnaps::slots + 1];
+    for (auto &m : many) {
+        m = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (test_snaps.open(m)) snaps_opened++;
+    }
+    snaps_intact = true;
+    for (size_t i = 0; i < ThreadSnaps::slots; i++) snaps_intact = snaps_intact && snaps_walk_open(many[i]) == 0;
+    for (auto &m : many) CloseHandle(m);
+    HANDLE again = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    snaps_again = test_snaps.open(again) && snaps_walk_open(again) == 0;
+    CloseHandle(again);
+    return 0;
+}
+
+static volatile LONG snaps_spin_stop = 0;
+
+static DWORD WINAPI snaps_spin(void *) {
+    while (!snaps_spin_stop) {
+        HANDLE h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (test_snaps.open(h)) snaps_walk_open(h);
+        CloseHandle(h);
+    }
+    return 0;
+}
+
+static DWORD snaps_walk_open(HANDLE h) {
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    bool ours = false;
+    DWORD seen = 0;
+    bool main_seen = false;
+    for (BOOL ok = test_snaps.step(h, &te, true, ours); ok; ok = test_snaps.step(h, &te, false, ours)) {
+        seen++;
+        if (te.th32ThreadID == GetCurrentThreadId()) main_seen = true;
+        if (te.th32OwnerProcessID != GetCurrentProcessId()) return 2;
+    }
+    if (!ours || GetLastError() != ERROR_NO_MORE_FILES) return 3;
+    if (!main_seen || seen < 2) return 4;
+    return 0;
+}
+
+static int fake_threads_left = 0;
+static LONG fake_threads_end = 0;
+
+static LONG NTAPI fake_next_thread(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE out) {
+    if (fake_threads_left-- <= 0) return fake_threads_end;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), out, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    return 0;
+}
+
+static void test_thread_snaps_partial() {
+    ThreadSnaps snaps;
+    HANDLE h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    THREADENTRY32 te{sizeof(te)};
+    bool ours = false;
+    fake_threads_left = 3;
+    fake_threads_end = LONG(0xC000009A);
+    check(!snaps.open(h, fake_next_thread), "a thread list Windows stopped giving halfway is handed to Windows instead of used");
+    check(!snaps.step(h, &te, true, ours) && !ours, "spice's thread pause never gets a half thread list");
+    fake_threads_left = 3;
+    fake_threads_end = LONG(0x8000001A);
+    int seen = 0;
+    if (snaps.open(h, fake_next_thread))
+        for (BOOL ok = snaps.step(h, &te, true, ours); ok; ok = snaps.step(h, &te, false, ours)) seen++;
+    check(seen == 3, "a thread list Windows finished normally is used in full");
+    snaps.forget(h);
+    CloseHandle(h);
+}
+
+static ThreadSnaps live_snaps;
+static HANDLE live_release = nullptr;
+static volatile LONG live_listed = 0;
+
+static HANDLE collecting, resume_collect;
+
+static LONG NTAPI paused_next(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE) {
+    SetEvent(collecting);
+    WaitForSingleObject(resume_collect, INFINITE);
+    return LONG(0x8000001A);
+}
+
+static DWORD WINAPI paused_snapshot(void *h) {
+    return live_snaps.open(h, paused_next);
+}
+
+static void test_collecting_snapshot() {
+    collecting = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    resume_collect = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE pending = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE worker = CreateThread(nullptr, 0, paused_snapshot, pending, 0, nullptr);
+    check(WaitForSingleObject(collecting, 3000) == WAIT_OBJECT_0, "a thread list is being collected");
+    HANDLE more[ThreadSnaps::slots];
+    size_t opened = 0;
+    for (auto &h : more) {
+        h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (live_snaps.open(h)) opened++;
+    }
+    check(opened == ThreadSnaps::slots - 1, "a thread list still being collected keeps its slot");
+    SetEvent(resume_collect);
+    WaitForSingleObject(worker, INFINITE);
+    for (auto h : more) {
+        live_snaps.forget(h);
+        CloseHandle(h);
+    }
+    live_snaps.forget(pending);
+    for (auto h : {worker, pending, resume_collect, collecting}) CloseHandle(h);
+}
+
+static DWORD WINAPI snaps_live(void *) {
+    HANDLE h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (live_snaps.open(h)) {
+        THREADENTRY32 te{sizeof(te)};
+        bool ours = false;
+        for (BOOL ok = live_snaps.step(h, &te, true, ours); ok; ok = live_snaps.step(h, &te, false, ours)) {
+        }
+        InterlockedIncrement(&live_listed);
+    }
+    CloseHandle(h);
+    WaitForSingleObject(live_release, INFINITE);
+    return 0;
+}
+
+static void test_thread_snaps_live() {
+    live_release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE threads[ThreadSnaps::slots];
+    for (auto &t : threads) t = CreateThread(nullptr, 0, snaps_live, nullptr, 0, nullptr);
+    ULONGLONG until = GetTickCount64() + 5000;
+    while (live_listed < LONG(ThreadSnaps::slots) && GetTickCount64() < until) Sleep(1);
+    check(live_listed == LONG(ThreadSnaps::slots), "all concurrent thread lists finish");
+    HANDLE h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    check(live_snaps.open(h), "threads that are still running but finished reading their thread lists don't use up the slots");
+    live_snaps.forget(h);
+    SetEvent(live_release);
+    for (auto &t : threads) {
+        WaitForSingleObject(t, INFINITE);
+        CloseHandle(t);
+    }
+    CloseHandle(h);
+    CloseHandle(live_release);
+}
+
+static void test_thread_snaps() {
+    test_collecting_snapshot();
+    test_thread_snaps_partial();
+    test_thread_snaps_live();
+    check(test_snaps.ready(), "spice's thread pause lists threads without the toolhelp snapshot");
+    HANDLE h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE heap = GetProcessHeap();
+    snaps_ready[0] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    snaps_ready[1] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    snaps_go = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    snaps_done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE probe = CreateThread(nullptr, 0, snaps_alloc, nullptr, 0, nullptr);
+    HANDLE walker = CreateThread(nullptr, 0, snaps_walk, h, 0, nullptr);
+    WaitForMultipleObjects(2, snaps_ready, TRUE, INFINITE);
+    HeapLock(heap);
+    SetEvent(snaps_go);
+    bool blocked = WaitForSingleObject(probe, 300) == WAIT_TIMEOUT;
+    bool walked = WaitForSingleObject(snaps_done, 3000) == WAIT_OBJECT_0;
+    HeapUnlock(heap);
+    WaitForSingleObject(probe, INFINITE);
+    WaitForSingleObject(walker, INFINITE);
+    DWORD code = snaps_code;
+    check(blocked, "a held heap lock stops other threads' allocations");
+    check(walked, "spice's thread pause lists threads while a suspended thread holds the heap lock");
+    check(code == 0, "spice's thread pause lists every thread of the game, then reports no more");
+    bool ours = true;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    test_snaps.forget(h);
+    check(!test_snaps.step(h, &te, true, ours) && !ours, "a closed thread list is handed back to Windows");
+    HANDLE crowd = CreateThread(nullptr, 0, snaps_crowd, nullptr, 0, nullptr);
+    WaitForSingleObject(crowd, INFINITE);
+    CloseHandle(crowd);
+    check(snaps_cycles, "spice's thread pause keeps working after many thread lists");
+    check(snaps_opened == ThreadSnaps::slots, "a thread list beyond the fixed slots is handed to Windows");
+    check(snaps_intact, "thread lists still being read stay intact when another list is opened");
+    check(snaps_again, "finished thread lists free their slots");
+    for (size_t i = 0; i < ThreadSnaps::slots; i++) {
+        HANDLE g = CreateThread(nullptr, 0, snaps_hold, nullptr, 0, nullptr);
+        WaitForSingleObject(g, INFINITE);
+        CloseHandle(g);
+    }
+    HANDLE late = CreateThread(nullptr, 0, snaps_once, nullptr, 0, nullptr);
+    WaitForSingleObject(late, INFINITE);
+    DWORD late_code = 9;
+    GetExitCodeThread(late, &late_code);
+    CloseHandle(late);
+    check(late_code == 0, "threads that listed threads and exited don't use up the slots");
+    snaps_spin_stop = 0;
+    HANDLE spinner = CreateThread(nullptr, 0, snaps_spin, nullptr, 0, nullptr);
+    Sleep(20);
+    bool never_stuck = true;
+    for (int i = 0; i < 200 && never_stuck; i++) {
+        SuspendThread(spinner);
+        HANDLE w = CreateThread(nullptr, 0, snaps_once, nullptr, 0, nullptr);
+        never_stuck = WaitForSingleObject(w, 2000) == WAIT_OBJECT_0;
+        ResumeThread(spinner);
+        WaitForSingleObject(w, INFINITE);
+        DWORD c = 9;
+        GetExitCodeThread(w, &c);
+        never_stuck = never_stuck && c == 0;
+        CloseHandle(w);
+    }
+    InterlockedExchange(&snaps_spin_stop, 1);
+    WaitForSingleObject(spinner, INFINITE);
+    CloseHandle(spinner);
+    check(never_stuck, "spice's thread pause never waits on a thread it has suspended mid-list");
+    CloseHandle(probe);
+    CloseHandle(walker);
+    CloseHandle(h);
+    CloseHandle(snaps_ready[0]);
+    CloseHandle(snaps_ready[1]);
+    CloseHandle(snaps_go);
+    CloseHandle(snaps_done);
+}
+
+static uint64_t store_hash(const void *key) {
+    uint64_t h;
+    std::memcpy(&h, key, 8);
+    return h % 5;
+}
+
+using TestStore = GlyphStore<12, 6>;
+
+static void store_record(std::vector<uint8_t> &blob, uint64_t id, uint32_t tag, uint32_t result, const std::vector<uint8_t> &data) {
+    uint8_t key[12] = {};
+    std::memcpy(key, &id, 8);
+    std::memcpy(key + 8, &tag, 4);
+    uint8_t metrics[6] = {1, 2, 3, 4, 5, uint8_t(result)};
+    uint32_t touched = 1, n = uint32_t(data.size());
+    auto put = [&](const void *p, size_t k) { blob.insert(blob.end(), static_cast<const uint8_t *>(p), static_cast<const uint8_t *>(p) + k); };
+    put(key, 12);
+    put(&result, 4);
+    put(&touched, 4);
+    put(metrics, 6);
+    put(&n, 4);
+    put(data.data(), data.size());
+}
+
+static const uint8_t *store_find(TestStore &st, uint64_t id, uint32_t tag) {
+    uint8_t key[12] = {};
+    std::memcpy(key, &id, 8);
+    std::memcpy(key + 8, &tag, 4);
+    return st.find(store_hash(key), key);
+}
+
+static void test_prepared_memory() {
+    PreparedMemory held;
+    HANDLE worker = held.start(1 << 20, true);
+    check(worker != nullptr, "glyph image memory starts being prepared on a spare thread");
+    LARGE_INTEGER f, a, b;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&a);
+    held.drop();
+    QueryPerformanceCounter(&b);
+    check((b.QuadPart - a.QuadPart) * 1000 < f.QuadPart * 100, "dropping prepared memory never waits for a thread that can't run yet");
+    ResumeThread(worker);
+    WaitForSingleObject(worker, INFINITE);
+    CloseHandle(worker);
+    PreparedMemory used;
+    HANDLE w2 = used.start(1 << 20, false);
+    uint8_t *mem = used.take(1 << 20);
+    bool zero = mem != nullptr;
+    for (size_t i = 0; mem && i < (1u << 20); i += 4096) zero = zero && mem[i] == 0;
+    if (mem) std::memset(mem, 7, 1 << 20);
+    if (w2) {
+        WaitForSingleObject(w2, INFINITE);
+        CloseHandle(w2);
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    check(zero && mem && VirtualQuery(mem, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT && mem[12345] == 7, "the game gets the prepared memory and keeps it after the spare thread finishes");
+    check(!used.take(1 << 20), "prepared memory is handed out once");
+    PreparedMemory other;
+    HANDLE w3 = other.start(1 << 20, false);
+    check(!other.take(1 << 21), "memory prepared for another size is not handed out");
+    other.drop();
+    if (w3) {
+        WaitForSingleObject(w3, INFINITE);
+        CloseHandle(w3);
+    }
+    if (mem) VirtualFree(mem, 0, MEM_RELEASE);
+}
+
+static void test_hash_memo() {
+    std::vector<uint8_t> font(20u << 20);
+    uint64_t s = 88172645463325252ull;
+    for (auto &b : font) {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        b = uint8_t(s);
+    }
+    uint64_t start = 1469598103934665603ull, want = start;
+    for (uint8_t b : font) want = (want ^ b) * 1099511628211ull;
+    MixMemo memo;
+    LARGE_INTEGER f, a, b, c, d;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&a);
+    uint64_t first = memo.mix(start, font.data(), font.size());
+    QueryPerformanceCounter(&b);
+    check(first == want && memo.dirty(), "a font seen for the first time gets the same glyph cache identity as before");
+    MixMemo next;
+    next.adopt(memo.blob());
+    QueryPerformanceCounter(&c);
+    uint64_t again = next.mix(start, font.data(), font.size());
+    QueryPerformanceCounter(&d);
+    check(again == want && !next.dirty(), "a font seen last boot keeps its glyph cache identity");
+    std::vector<uint8_t> damaged = memo.blob();
+    damaged.back() ^= 1;
+    MixMemo broken;
+    broken.adopt(damaged);
+    check(broken.mix(start, font.data(), font.size()) == want, "a damaged font memory file never changes a font's glyph cache identity");
+    MixMemo crowded;
+    for (uint64_t i = 0; i < MixMemo::max_rows + 20; i++) crowded.mix(i, font.data(), 64);
+    MixMemo crowded_next;
+    crowded_next.adopt(crowded.blob());
+    bool newest = true;
+    for (uint64_t i = 20; i < MixMemo::max_rows + 20; i++) newest = newest && crowded_next.mix(i, font.data(), 64) == fnv_mix(i, font.data(), 64);
+    check(newest && !crowded_next.dirty(), "the font memory keeps the most recent fonts when it is full");
+    check((d.QuadPart - c.QuadPart) * 3 < (b.QuadPart - a.QuadPart) + f.QuadPart / 1000, "a font seen last boot is recognised several times faster than hashing it byte by byte");
+    font[12345] ^= 1;
+    uint64_t changed = start;
+    for (uint8_t x : font) changed = (changed ^ x) * 1099511628211ull;
+    check(next.mix(start, font.data(), font.size()) == changed && next.dirty(), "a changed font gets a new glyph cache identity");
+    check(next.mix(start ^ 1, font.data(), 100) == fnv_mix(start ^ 1, font.data(), 100), "the same font after different fonts gets its own identity");
+    check(quick_hash(font.data(), 31) != quick_hash(font.data() + 1, 31) && quick_hash(nullptr, 0) == quick_hash(font.data(), 0), "short and empty fonts are told apart");
+}
+
+static void test_glyph_store() {
+    std::vector<uint8_t> blob;
+    for (uint64_t i = 0; i < 300; i++) store_record(blob, i, 7, uint32_t(i), std::vector<uint8_t>(i % 9, uint8_t(i)));
+    store_record(blob, 42, 7, 4242, {9, 9});
+    size_t whole = blob.size();
+    store_record(blob, 999, 7, 1, {1, 2, 3, 4});
+    blob.resize(blob.size() - 2);
+    TestStore st(store_hash);
+    st.adopt(blob);
+    bool all = true;
+    for (uint64_t i = 0; i < 300; i++) {
+        if (i == 42) continue;
+        const uint8_t *r = store_find(st, i, 7);
+        all = all && r && TestStore::result(r) == i && TestStore::size(r) == i % 9 && (i % 9 == 0 || TestStore::data(r)[0] == uint8_t(i)) &&
+              TestStore::metrics(r)[5] == uint8_t(i) && TestStore::touched(r) == 1;
+    }
+    check(all, "every saved glyph comes back from the glyph cache file");
+    const uint8_t *dup = store_find(st, 42, 7);
+    check(dup && TestStore::result(dup) == 4242 && TestStore::size(dup) == 2, "a glyph saved twice comes back as its latest version");
+    check(!store_find(st, 999, 7), "a glyph cut off at the end of the file is ignored");
+    check(!store_find(st, 5, 8), "a glyph never saved is not found even when its hash matches another");
+    check(st.count() == 300, "the glyph cache counts each glyph once");
+    uint8_t metrics[6] = {6, 6, 6, 6, 6, 6};
+    std::vector<uint8_t> added;
+    for (uint64_t i = 1000; i < 1400; i++) {
+        uint8_t key[12] = {};
+        std::memcpy(key, &i, 8);
+        uint32_t tag = 7;
+        std::memcpy(key + 8, &tag, 4);
+        uint8_t d[3] = {uint8_t(i), 1, 2};
+        st.add(key, uint32_t(i), 0, metrics, d, 3);
+    }
+    bool grown = true;
+    for (uint64_t i = 0; i < 1400; i++) {
+        if (i >= 300 && i < 1000) continue;
+        const uint8_t *r = store_find(st, i, 7);
+        grown = grown && r && (i == 42 || TestStore::result(r) == i);
+    }
+    check(grown, "glyphs rendered during play are found alongside the saved ones");
+    std::vector<uint8_t> out = st.take_unsaved();
+    check(st.take_unsaved().empty(), "rendered glyphs are saved once");
+    std::vector<uint8_t> next(blob.begin(), blob.begin() + whole);
+    next.insert(next.end(), out.begin(), out.end());
+    TestStore again(store_hash);
+    again.adopt(next);
+    const uint8_t *r = store_find(again, 1399, 7);
+    check(again.count() == 700 && r && TestStore::result(r) == 1399 && TestStore::size(r) == 3 && TestStore::data(r)[0] == uint8_t(1399) && TestStore::touched(r) == 0,
+          "glyphs rendered during play come back on the next boot");
+    TestStore empty(store_hash);
+    empty.adopt({});
+    check(!store_find(empty, 1, 7), "an empty glyph cache finds nothing");
+
+    wchar_t dir[MAX_PATH];
+    GetTempPathW(MAX_PATH, dir);
+    std::wstring path = std::wstring(dir) + L"spicefast-glyph-test.bin";
+    auto write_all = [&](const std::vector<uint8_t> &b) {
+        HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        DWORD put = 0;
+        if (!b.empty()) WriteFile(f, b.data(), DWORD(b.size()), &put, nullptr);
+        CloseHandle(f);
+    };
+    auto read_all = [&]() {
+        std::vector<uint8_t> b;
+        HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return b;
+        LARGE_INTEGER size{};
+        GetFileSizeEx(f, &size);
+        b.resize(size_t(size.QuadPart));
+        DWORD got = 0;
+        if (!b.empty()) ReadFile(f, b.data(), DWORD(b.size()), &got, nullptr);
+        CloseHandle(f);
+        return b;
+    };
+    auto add_one = [&](TestStore &s, uint64_t id) {
+        uint8_t key[12] = {}, metrics[6] = {6, 5, 4, 3, 2, 1}, d[5] = {uint8_t(id), 7, 7, 7, 7};
+        uint32_t tag = 7;
+        std::memcpy(key, &id, 8);
+        std::memcpy(key + 8, &tag, 4);
+        s.add(key, uint32_t(id), 0, metrics, d, 5);
+    };
+    auto save = [&](TestStore &s) {
+        size_t keep = s.saved();
+        std::vector<uint8_t> more = s.take_unsaved();
+        size_t end = append_records(path.c_str(), keep, more);
+        s.mark_saved(end);
+        return end != TestStore::unknown;
+    };
+    write_all(blob);
+    TestStore cut(store_hash);
+    cut.adopt(read_all());
+    add_one(cut, 5000);
+    bool saved_cut = save(cut);
+    add_one(cut, 5001);
+    bool saved_more = save(cut);
+    TestStore healed(store_hash);
+    healed.adopt(read_all());
+    const uint8_t *a = store_find(healed, 5000, 7), *b = store_find(healed, 5001, 7), *c = store_find(healed, 299, 7);
+    check(saved_cut && saved_more && healed.count() == 302 && a && b && c && TestStore::data(a)[0] == uint8_t(5000) && TestStore::size(a) == 5 &&
+              TestStore::data(b)[0] == uint8_t(5001) && TestStore::result(c) == 299 && healed.saved() == read_all().size(),
+          "glyphs saved after a cut-off glyph file come back intact on the next boot");
+    TestStore blind(store_hash);
+    blind.adopt({}, false);
+    add_one(blind, 6000);
+    std::vector<uint8_t> before = read_all();
+    check(!save(blind) && read_all() == before, "a glyph file that could not be read is left alone");
+    std::vector<uint8_t> grown_file = read_all();
+    TestStore stale(store_hash);
+    stale.adopt(grown_file);
+    write_all(std::vector<uint8_t>(grown_file.begin(), grown_file.begin() + 17));
+    add_one(stale, 7000);
+    save(stale);
+    add_one(stale, 7001);
+    save(stale);
+    TestStore fresh(store_hash);
+    fresh.adopt(read_all());
+    const uint8_t *f7 = store_find(fresh, 7000, 7), *f71 = store_find(fresh, 7001, 7);
+    check(f7 && f71 && fresh.count() == 2 && TestStore::data(f7)[0] == uint8_t(7000) && fresh.saved() == read_all().size(),
+          "a glyph file cut short by something else still reads cleanly after saving twice");
+    DeleteFileW(path.c_str());
+    TestStore none(store_hash);
+    none.adopt({});
+    add_one(none, 8000);
+    bool created = save(none);
+    TestStore first(store_hash);
+    first.adopt(read_all());
+    check(created && store_find(first, 8000, 7) && first.count() == 1, "the first glyph file is created from scratch");
+    DeleteFileW(path.c_str());
+}
+
+static void test_drive_ahead() {
+    using namespace drive_fake;
+    DriveApi api{open, ioctl, close};
+    const char *drive = "\\\\.\\PhysicalDrive0";
+    std::vector<uint8_t> query = {0, 2, 0, 0, 0xd0, 0, 0, 0x4f, 0xc2, 0xa0, 0xb0};
+
+    reset();
+    open_error = 0;
+    DriveAhead ahead(drive, 0xC0000000, 3, OPEN_EXISTING, 0x7c088, query, 0x210);
+    ahead.read(api);
+    check(opens == 1 && ioctls == 1 && closes == 1, "the drive health is read once ahead of the game");
+    HANDLE h = ahead.open(api, drive, 0xC0000000, 3, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(h != INVALID_HANDLE_VALUE && GetLastError() == 0 && opens == 1, "the game opens the drive without waiting on it");
+    std::vector<uint8_t> out(0x210, 0xEE), want(0x210, 0xEE);
+    DWORD got = 0;
+    BOOL ok = ahead.ioctl(api, h, 0x7c088, query.data(), DWORD(query.size()), out.data(), 0x210, &got, nullptr);
+    for (int i = 0; i < 6; i++) want[i] = uint8_t(0x7c088 + i + 1 + query[0]);
+    check(ok && got == 6 && out == want && GetLastError() == ERROR_MORE_DATA && ioctls == 1,
+          "the game gets exactly the answer the drive gave, down to the bytes it left alone and the error code");
+    check(ahead.close(api, h) && closes == 1, "closing the game's drive handle needs no real close");
+
+    HANDLE again = ahead.open(api, drive, 0xC0000000, 3, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(again == next && opens == 2, "a second look at the drive reads it live");
+    ahead.ioctl(api, again, 0x7c088, query.data(), DWORD(query.size()), out.data(), 0x210, &got, nullptr);
+    check(ioctls == 2, "a second health read asks the drive");
+    ahead.close(api, again);
+    check(closes == 2, "a live drive handle is really closed");
+
+    reset();
+    DriveAhead other(drive, 0xC0000000, 3, OPEN_EXISTING, 0x7c088, query, 0x210);
+    other.read(api);
+    HANDLE h1 = other.open(api, "\\\\.\\PhysicalDrive1", 0xC0000000, 3, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(h1 == next && opens == 2 && last_path == "\\\\.\\PhysicalDrive1", "another drive opens for real");
+    HANDLE hs = other.open(api, drive, GENERIC_READ, 3, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(hs == next && opens == 3, "the drive opened another way opens for real");
+
+    reset();
+    DriveAhead changed(drive, 0xC0000000, 3, OPEN_EXISTING, 0x7c088, query, 0x210);
+    changed.read(api);
+    HANDLE hc = changed.open(api, drive, 0xC0000000, 3, nullptr, OPEN_EXISTING, 0, nullptr);
+    std::vector<uint8_t> q2 = query;
+    q2[4] = 0xd1;
+    changed.ioctl(api, hc, 0x7c088, q2.data(), DWORD(q2.size()), out.data(), 0x210, &got, nullptr);
+    check(opens == 2 && ioctls == 2 && closes == 2, "a different question is put to the drive itself");
+    check(out[0] == uint8_t(0x7c088 + 2 + 0) && got == 6, "the answer to a different question comes from the drive");
+    check(changed.close(api, hc) && closes == 2, "after a live question the game's handle still closes cleanly");
+    SetLastError(0);
+    check(!changed.ioctl(api, hc, 0x7c088, query.data(), DWORD(query.size()), out.data(), 0x210, &got, nullptr) && GetLastError() == ERROR_INVALID_HANDLE && ioctls == 2,
+          "a closed drive handle is refused like any closed handle");
+
+    reset();
+    fail_open = true;
+    DriveAhead denied(drive, 0xC0000000, 3, OPEN_EXISTING, 0x7c088, query, 0x210);
+    denied.read(api);
+    SetLastError(0);
+    HANDLE hd = denied.open(api, drive, 0xC0000000, 3, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(hd == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED && opens == 1, "a drive the game may not open is refused the same way");
+
+    reset();
+    DriveAhead late(drive, 0xC0000000, 3, OPEN_EXISTING, 0x7c088, query, 0x210);
+    std::thread t([&] {
+        Sleep(50);
+        late.read(api);
+    });
+    HANDLE hl = late.open(api, drive, 0xC0000000, 3, nullptr, OPEN_EXISTING, 0, nullptr);
+    t.join();
+    check(hl != INVALID_HANDLE_VALUE && opens == 1, "a game that asks before the early read is done waits for it instead of asking twice");
+
+    reset();
+    fail_close = true;
+    DriveAhead closing(drive, 0xC0000000, 3, OPEN_EXISTING, 0x7c088, query, 0x210);
+    closing.read(api);
+    fail_close = false;
+    HANDLE hx = closing.open(api, drive, 0xC0000000, 3, nullptr, OPEN_EXISTING, 0, nullptr);
+    closing.ioctl(api, hx, 0x7c088, query.data(), DWORD(query.size()), out.data(), 0x210, &got, nullptr);
+    SetLastError(0);
+    check(!closing.close(api, hx) && GetLastError() == ERROR_INVALID_HANDLE && closes == 1, "closing the game's drive handle gives the answer the drive's close gave");
+
+    reset();
+    DriveAhead never(drive, 0xC0000000, 3, OPEN_EXISTING, 0x7c088, query, 0x210);
+    never.abandon();
+    HANDLE hn = never.open(api, drive, 0xC0000000, 3, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(hn == next && opens == 1, "without an early read the drive is opened live");
+}
+
 static std::vector<uint8_t> unhex(const char *s) {
     std::vector<uint8_t> out;
     for (size_t i = 0; s[i] && s[i + 1]; i += 2) {
@@ -2346,6 +3796,13 @@ static void test_read_ahead() {
 int main() {
     test_flat_cache();
     test_read_ahead();
+    test_drive_ahead();
+    test_thread_snaps();
+    test_prepared_memory();
+    test_glyph_store();
+    test_hash_memo();
+    test_xml_cache_rule();
+    test_dc_fonts();
     test_xrpc_cache();
     test_eventlog();
     test_spice_event_log();
@@ -2361,12 +3818,21 @@ int main() {
     test_instance_lock();
     test_game_windows();
     test_exclusive_fullscreen();
+    test_overlay_size();
     test_splash_rect();
     test_splash_above_game();
     test_window_rect_file();
     test_fit_art();
     test_splash_theme();
     test_game_kind();
+    test_ip_table();
+    test_gd_steps();
+    test_gd_pack();
+    test_gd_lzss();
+    test_gd_lzss_tokens();
+    test_gd_afp();
+    test_gd_read_ahead();
+    test_rect_copy();
     test_refresh_judge();
     test_cadence_fit();
     test_commit_decision();
@@ -2384,6 +3850,7 @@ int main() {
     test_adpcm();
     test_atlas_pack();
     test_glyph_outline_single_call();
+    test_asio_lookup();
     test_hang_report();
     test_hang_report_during_loads();
     test_std_relay();

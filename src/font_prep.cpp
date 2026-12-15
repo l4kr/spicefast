@@ -72,7 +72,7 @@ bool FontPrep::provide(size_t index, std::vector<uint8_t> bytes, void *handle, u
     return true;
 }
 
-void *FontPrep::claim(const void *data, uint32_t size, uint32_t *count, unsigned wait_ms) {
+void *FontPrep::claim(const void *data, uint32_t size, uint32_t *count, unsigned wait_ms, uint64_t *hash) {
     std::unique_lock<std::mutex> g(lock_);
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
     for (size_t i = 0; i < entries_.size(); i++) {
@@ -83,6 +83,7 @@ void *FontPrep::claim(const void *data, uint32_t size, uint32_t *count, unsigned
         e.state = Claimed;
         e.bytes = {};
         if (count) *count = e.count;
+        if (hash) *hash = e.font.hash;
         return e.handle;
     }
     return nullptr;
@@ -99,8 +100,8 @@ std::vector<void *> FontPrep::unclaimed() {
     return out;
 }
 
-void FontPrep::seen(const void *data, uint32_t size) {
-    uint64_t h = font_hash(data, size);
+void FontPrep::seen(const void *data, uint32_t size, uint64_t known) {
+    uint64_t h = known ? known : font_hash(data, size);
     std::lock_guard<std::mutex> g(lock_);
     calls_.push_back({size, h, {}});
 }

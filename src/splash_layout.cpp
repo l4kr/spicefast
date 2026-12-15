@@ -11,8 +11,33 @@ static long height(const RECT &r) { return r.bottom - r.top; }
 static long long area(const RECT &r) { return (long long)width(r) * height(r); }
 static bool usable(const RECT &r) { return width(r) >= min_side && height(r) >= min_side; }
 
-GameWindows classify_game_windows(const std::vector<RECT> &windows) {
+SIZE overlay_size(int w, int h, bool shrink) {
+    while (shrink && std::max(w, h) > 2560 && w % 2 == 0 && h % 2 == 0) {
+        w /= 2;
+        h /= 2;
+    }
+    return {w, h};
+}
+
+static int titled(const std::vector<RECT> &windows, const std::vector<std::wstring> &titles, const wchar_t *name) {
+    for (int i = 0; i < int(windows.size()) && i < int(titles.size()); i++)
+        if (titles[i] == name) return i;
+    return -1;
+}
+
+GameWindows classify_game_windows(const std::vector<RECT> &windows, const std::vector<std::wstring> &titles) {
     GameWindows g;
+    int cabinet = titled(windows, titles, L"GITADORA");
+    if (cabinet >= 0) {
+        g.main = windows[cabinet];
+        g.main_index = cabinet;
+        int touch = titled(windows, titles, L"SMALL");
+        if (touch >= 0) {
+            g.sub = windows[touch];
+            g.sub_index = touch;
+        }
+        return g;
+    }
     int portrait = -1, first = -1, second = -1;
     for (int i = 0; i < int(windows.size()); i++) {
         auto &r = windows[i];

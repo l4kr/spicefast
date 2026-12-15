@@ -3,8 +3,19 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <string>
 #include "../src/fixes.h"
 #include "../src/game_id.h"
+
+Fix fix_gdboot();
+size_t fontprep_discovered(const Module &game, const std::wstring &game_dir);
+
+static std::wstring parent_of(const char *dir) {
+    std::string d(dir);
+    size_t cut = d.find_last_of("\\/");
+    d = cut == std::string::npos ? d : d.substr(0, cut);
+    return std::wstring(d.begin(), d.end());
+}
 
 static int failures = 0;
 
@@ -117,6 +128,7 @@ static int iidx_main(const char *dir) {
         auto slot = find_device_slot(game);
         check(slot && rva(reinterpret_cast<const uint8_t *>(slot), L"bm2dx.dll") == 0xc1eb440, "the game's graphics device found");
     }
+    check(fontprep_discovered(load_module(L"bm2dx.dll"), parent_of(dir)) == 15, "on a first boot IIDX gets the same 15 fonts ready that the game registers");
     {
         uint8_t off = 0;
         int32_t mode = -1;
@@ -124,6 +136,86 @@ static int iidx_main(const char *dir) {
         check(getter && rva(static_cast<const uint8_t *>(getter), L"bm2dx.dll") == 0x8556e0 && off == 8 && mode == 3, "the game's 120 Hz mode switch found, so 60 Hz mode is told apart");
     }
     if (failures == 0) std::printf("locate iidx: all tests passed\n");
+    return failures == 0 ? 0 : 1;
+}
+
+static const std::map<std::string, std::set<uintptr_t>> gd_want = {
+    {"title step", {0x230da0}},
+    {"title wipe", {0x230b70}},
+    {"boot step updates", {0x225a10, 0x226190, 0x2279f0, 0x228b90, 0x229230, 0x2299d0, 0x22a630, 0x22b1d0, 0x22b7a0, 0x22c7e0, 0x22cc20, 0x22de30, 0x22e870}},
+    {"boot skips", {0x22de30, 0x22e870}},
+    {"test menu watch", {0x22cc20}},
+    {"backup RAM notice watch", {0x225790}},
+    {"boot path exits", {0x231520, 0x2316d0, 0x2320a0, 0x232d10, 0x2330e0, 0x243340, 0x243850, 0x243c70, 0x24af90, 0x24dd50, 0x24fb60, 0x2513c0, 0x253300, 0x2589c0, 0x259800, 0x25a670, 0x25ac40, 0x25af30, 0x25eb30, 0x261220, 0x261ee0, 0x2623f0, 0x1e4370, 0x1e4b00, 0x1e5240}},
+    {"boot frame cap", {0x420360}},
+    {"boot frame delay", {0x1a3a0e, 0x1489c3, 0x1c9413}},
+    {"boot yield", {0x1489d2, 0x1c9422}},
+    {"boot error", {0x1a5b40}},
+    {"error screen", {0x1a61c0}},
+    {"drive health read ahead", {0x14bc46, 0x14bccf, 0x14bcd8}},
+    {"sound bank reads", {0x413fca, 0x414087, 0x41417a}},
+    {"warning wait", {0x22cf50}},
+    {"jacket warm-up", {0x1bc2f0}},
+    {"jacket worker done flag", {0x22bbdc}},
+    {"missing file retries", {0x14d901, 0x14d9c4}},
+    {"coin settings pause", {0x196ac3}},
+    {"glyph image uploads", {0xa7b2d, 0xa7d3b, 0xa7d6c}},
+    {"prebaked glyph images", {0xa70d3, 0xa7216, 0xa7a1d}},
+    {"glyph image memory ahead", {0xa6e8c}},
+    {"glyph atlas packer", {0xa7dd0}},
+    {"texture decoder", {0x183520}},
+    {"afp archives read ahead", {0xd63f2, 0xd641f, 0xd643c, 0xd6458, 0xd646c}},
+    {"io board reset", {0x1707f0}},
+    {"iat win10actlog.dll", {0x3000, 0x3008}},
+    {"asio driver lookup", {0x15e3ec, 0x15e441, 0x15e739, 0x15e794}},
+    {"card reader", {0xf740}},
+    {"card reader sync", {0xb3d0, 0x11260}},
+    {"iat libaio.dll", {0x18278, 0x18280}},
+    {"iat gdxg.dll", {0x5840b8, 0x5840c0, 0x5840e0, 0x584100, 0x584148, 0x584168, 0x584178, 0x5841a0, 0x5843c0, 0x584418, 0x584420, 0x584450, 0x584520, 0x584880, 0x584888, 0x584940, 0x584948}},
+    {"iat avs2-core.dll", {0xaa210, 0xaa218, 0xaa220, 0xaa338}},
+    {"lz create", {0x64750}},
+    {"lz operate", {0x648c0}},
+    {"lz finish", {0x64900}},
+    {"lz destroy", {0x64940}},
+    {"avs memcpy", {0x800a0}},
+};
+
+static int gd_main(const char *dir) {
+    if (!map_all(dir, {"avs2-core.dll", "avs2-ea3.dll", "libaio.dll", "libaio-iob.dll", "win10actlog.dll", "gdxg.dll"})) return 2;
+    g_dry_run = true;
+    install();
+    check(current_game() == GameKind::Gitadora, "the Gitadora game DLL is detected");
+    std::map<std::string, std::set<uintptr_t>> got;
+    for (auto &p : g_planned) {
+        uintptr_t r = 0;
+        std::string mod = module_of(p.second, r);
+        std::string name = p.first == "iat" ? "iat " + mod : p.first;
+        got[name].insert(r);
+        std::printf("%-26s %-16s %llx\n", name.c_str(), mod.c_str(), (unsigned long long)r);
+    }
+    for (auto &g : got) {
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "%s is a Gitadora fix", g.first.c_str());
+        check(gd_want.count(g.first) == 1, msg);
+    }
+    for (auto &w : gd_want) {
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "%s lands on the expected instruction(s)", w.first.c_str());
+        check(got[w.first] == w.second, msg);
+    }
+    {
+        Module avs = load_module(L"avs2-core.dll");
+        const uint8_t *resume = nullptr;
+        auto site = find_inline_calibration(avs, &resume);
+        check(site && rva(site, L"avs2-core.dll") == 0x56247, "inline cpu clock calibration found");
+        check(resume && rva(resume, L"avs2-core.dll") == 0x56398, "the code after the calibration found");
+    }
+    {
+        auto list = fixes_for(GameKind::Gitadora);
+        check(!list.empty() && std::strcmp(list.back().name, fix_gdboot().name) == 0, "a boot fix that gives up still stops every boot-time fix it finishes");
+    }
+    check(fontprep_discovered(load_module(L"gdxg.dll"), parent_of(dir)) == 13, "on a first boot Gitadora gets all 13 font files ready that the game registers");
+    if (failures == 0) std::printf("locate gitadora: all tests passed\n");
     return failures == 0 ? 0 : 1;
 }
 
@@ -135,6 +227,8 @@ int main(int argc, char **argv) {
     char probe[MAX_PATH];
     std::snprintf(probe, sizeof(probe), "%s\\bm2dx.dll", argv[1]);
     if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) return iidx_main(argv[1]);
+    std::snprintf(probe, sizeof(probe), "%s\\gdxg.dll", argv[1]);
+    if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) return gd_main(argv[1]);
     char path[MAX_PATH];
     for (const char *name : {"avs2-core.dll", "libaio.dll", "libaio-iob.dll", "soundvoltex.dll"}) {
         std::snprintf(path, sizeof(path), "%s\\%s", argv[1], name);

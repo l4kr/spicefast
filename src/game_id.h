@@ -4,7 +4,7 @@
 
 #include <string>
 
-enum class GameKind { Unknown, Vortex, Iidx };
+enum class GameKind { Unknown, Vortex, Iidx, Gitadora };
 
 struct GameDll {
     GameKind kind = GameKind::Unknown;

@@ -43,6 +43,7 @@ void count_slot(void **vt) {
     counted_orig[Slot] = vt[Slot];
     vt[Slot] = reinterpret_cast<void *>(&counted<Slot>);
     VirtualProtect(&vt[Slot], sizeof(void *), old, &old);
+    scan_memo_touch(&vt[Slot], sizeof(void *));
 }
 
 void count_draws(IDirect3DDevice9 *dev) {
@@ -149,17 +150,10 @@ bool apply(const Module &game) {
     verify = !g_dry_run && GetFileAttributesW((cache_dir() + L"verify").c_str()) != INVALID_FILE_ATTRIBUTES;
     setup_fn = reinterpret_cast<WrappedFn>(const_cast<uint8_t *>(a));
     titles_fn = reinterpret_cast<WrappedFn>(const_cast<uint8_t *>(b));
-    uint8_t call[6] = {0xE8, 0, 0, 0, 0, 0x90};
-    if (!g_dry_run) {
-        auto thunk = near_jump(site, reinterpret_cast<const void *>(&upload));
-        if (!thunk) return patch_bytes(what, nullptr, nullptr, 0);
-        auto disp = static_cast<int32_t>(thunk - (site + 5));
-        std::memcpy(call + 1, &disp, 4);
-    }
     bool ok = true;
     for (auto c : ca) ok = redirect_call(what, c, reinterpret_cast<const void *>(&setup)) && ok;
     for (auto c : cb) ok = redirect_call(what, c, reinterpret_cast<const void *>(&titles)) && ok;
-    return patch_bytes(what, site, call, sizeof(call)) && ok;
+    return redirect_call6(what, site, reinterpret_cast<const void *>(&upload)) && ok;
 }
 
 }

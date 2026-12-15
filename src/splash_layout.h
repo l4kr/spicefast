@@ -10,7 +10,9 @@ struct GameWindows {
     int main_index = -1, sub_index = -1;
 };
 
-GameWindows classify_game_windows(const std::vector<RECT> &windows);
+GameWindows classify_game_windows(const std::vector<RECT> &windows, const std::vector<std::wstring> &titles = {});
+
+SIZE overlay_size(int w, int h, bool shrink);
 
 bool exclusive_fullscreen(const RECT &window, const RECT &monitor, bool d3d_full_screen);
 

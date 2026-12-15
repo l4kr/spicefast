@@ -1,5 +1,6 @@
 #include "fixes.h"
 
+Fix fix_gddrive();
 Fix fix_camera();
 Fix fix_serial();
 Fix fix_backup();
@@ -35,6 +36,15 @@ Fix fix_iidxoutline();
 Fix fix_iidxpack();
 Fix fix_iidxifs();
 Fix fix_adpcm();
+Fix fix_gdasio();
+Fix fix_gdboot();
+Fix fix_gdwaits();
+Fix fix_gdglyph();
+Fix fix_gdpack();
+Fix fix_gdlzss();
+Fix fix_gdafp();
+Fix fix_gdcache();
+Fix fix_gdaddr();
 Fix fix_xrpccache();
 Fix fix_asio();
 Fix fix_readahead();
@@ -48,6 +58,8 @@ std::vector<Fix> fixes_for(GameKind kind) {
                 fix_eventlog(), fix_loader(), fix_settle(), fix_sound(), fix_propcache(), fix_cstream(), fix_mfcache(), fix_fontprep(), fix_glyph(), fix_avsmem(), fix_waveasync(), fix_outline(), fix_bootscene(), fix_sleeps(), fix_lzprefetch(), fix_fontasync(), fix_adpcm(), fix_bootfiles(), fix_readahead(), fix_asio(), fix_sdvxpace()};
     case GameKind::Iidx:
         return {fix_iidxscene(), fix_bootfiles(), fix_readahead(), fix_monitorcheck(), fix_monitorrate(), fix_iidxlogo(), fix_iidxwaits(), fix_iidxbackup(), fix_iidxcharts(), fix_iidxfonts(), fix_iidxoutline(), fix_iidxpack(), fix_iidxifs(), fix_xrpccache(), fix_serial(), fix_eventlog(), fix_cstream(), fix_fontprep(), fix_glyph(), fix_avsmem(), fix_adpcm(), fix_asio(), fix_iidxpace()};
+    case GameKind::Gitadora:
+        return {fix_gdwaits(), fix_gdglyph(), fix_gdpack(), fix_gdlzss(), fix_gdafp(), fix_gdaddr(), fix_serial(), fix_eventlog(), fix_cstream(), fix_bootfiles(), fix_readahead(), fix_fontprep(), fix_gdcache(), fix_avsmem(), fix_gdasio(), fix_propcache(), fix_gddrive(), fix_gdboot()};
     default:
         return {};
     }

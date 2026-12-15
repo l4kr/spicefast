@@ -1,6 +1,6 @@
 # spicefast
 
-Cuts boot time for Vortex and To-DX on 64-bit spice2x by about **90%**.
+Cuts boot time for Vortex, To-DX, and GITADORA on 64-bit spice2x by about **90%**.
 
 *Estimates on an SSD; times vary with your drive.*
 
@@ -12,6 +12,8 @@ Use **spice2x 26-12-07 or newer** for best performance.
 2. In spicecfg, set **Inject EARLY DLL Hooks** (`-z`) to `spicefast.dll`.
    The plain Inject DLL Hooks field loads too late and gives only part of the speedup.
 3. Launch spice as usual.
+
+**GITADORA:** pass spice's `-nicspoof offline` and `-icmphook` options to get past its network checks; with spicefast loaded, the game no longer stops with error 5-1506 (IP address changed) when the address is spoofed.
 
 On first launch, Spicefast will cache data to %LOCALAPPDATA%\spicefast 
 
@@ -87,13 +89,46 @@ On first launch, Spicefast will cache data to %LOCALAPPDATA%\spicefast
 
 </details>
 
+### GITADORA
+
+- Supports GuitarFreaks and DrumMania on GALAXY WAVE DELTA (M32). Across 30 consecutive boots on the test PC with warm caches, the median time from process start to the game's `boot finished` marker was 2.33 seconds (2.24 to 2.73 seconds), down from roughly 75 seconds stock.
+- Skips warning screens, logos and fixed delays while the game runs its startup checks.
+- Shows title art on both displays during startup. The loading screen closes when an error or backup RAM notice needs attention.
+
+<details>
+<summary>What gets sped up</summary>
+
+| Startup work | How spicefast speeds it up |
+|---|---|
+| Warning and logo screens | Skips the KONAMI, e-amusement, BEMANI, RSA and warning screens |
+| Title screen | Avoids a duplicate archive load and runs the opening wipe behind the loading screen. The title animation keeps its normal pace |
+| Boot steps | Runs ready steps back to back and skips fixed frame delays, jacket warm-up pauses and the I/O board reset delay |
+| Card reader | Skips settle and line-quiet timers on spice's emulated reader only |
+| Boot files and game archives | Remembers the files needed at launch and reads them and the AFP archives ahead on spare threads |
+| Large XML files | Caches the parsed music database and three other large XML files between boots |
+| Asset and texture decompression | Uses faster AVS LZ and LZSS decoders with byte-identical output |
+| Glyph packing and uploads | Preserves the game's atlas placements and combines 65 texture uploads into one for 14,422 glyphs |
+| Fonts | Registers fonts early, checks file hashes and prepares the glyph cache on a spare thread |
+| Sound banks | Continues immediately when more data is ready and still waits when the queue is empty |
+| Graphics driver | Warms up Windows Direct3D 9 in the background when compatible with the launch options and other plugins |
+| System checks | Reads the Windows Application log and drive health data in the background |
+| ASIO driver lookup | Opens the driver's COM class directly |
+| Code search | Rechecks saved matches and searches changed code again. Missing signatures leave the corresponding fixes off |
+| Hook setup | Lists only the game's threads and avoids allocating memory while threads are paused |
+| CPU clock calibration | Reuses the first boot's calibrated rate after a short check |
+| AVS memory copies | Uses the system memory copy routine in place of a byte-by-byte loop |
+| Input devices | Reuses device names cached from the last boot |
+| Network address | Keeps the Windows address table consistent with spice's `-nicspoof` setting to avoid error 5-1506 |
+
+</details>
+
 ## How it works
 
 spice loads `spicefast.dll` before the game, skipping fixed waits while real checks still run, caching startup work between boots, and using spare cores. Faster drop-in routines replace slow paths, each verified for byte-identical output against the original.
 
 ## Building
 
-Run `build.cmd` with Visual Studio 2022 Build Tools (set `SPICEFAST_GAME` to your game folder first if you also want to run the tests against real game files).
+Run `build.cmd` with Visual Studio 2022 Build Tools (set `SPICEFAST_GAME`, `SPICEFAST_IIDX`, or `SPICEFAST_GD` to your Vortex, To-DX, or GITADORA game folder to run tests against real game files).
 
 ## License
 

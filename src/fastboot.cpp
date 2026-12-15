@@ -142,20 +142,32 @@ static const RipIndex &rip_index(const Module &m) {
 }
 
 std::vector<const uint8_t *> find_rip_refs(const Module &m, const uint8_t *target) {
-    std::vector<const uint8_t *> refs;
-    if (!m.text || !target) return refs;
-    const RipIndex &ix = rip_index(m);
-    auto it = std::lower_bound(ix.refs.begin(), ix.refs.end(), std::make_pair(target, static_cast<const uint8_t *>(nullptr)));
-    for (; it != ix.refs.end() && it->first == target; ++it) refs.push_back(it->second);
-    return refs;
+    if (!m.text || !target || m.text_size < 7) return {};
+    auto is_ref = [&](const uint8_t *q) {
+        return size_t(q - m.text) <= m.text_size - 7 && ((q[0] & 0xF8) == 0x48 || (q[0] & 0xF8) == 0x40) && q[1] == 0x8D && (q[2] & 0xC7) == 0x05 &&
+               rel32_target(q, 3, 7) == target;
+    };
+    auto search = [&](size_t from, size_t to) {
+        std::vector<const uint8_t *> refs;
+        if (from != 0 || to != m.text_size) {
+            for (size_t i = from; i < to; i++)
+                if (is_ref(m.text + i)) refs.push_back(m.text + i);
+            return refs;
+        }
+        const RipIndex &ix = rip_index(m);
+        auto it = std::lower_bound(ix.refs.begin(), ix.refs.end(), std::make_pair(target, static_cast<const uint8_t *>(nullptr)));
+        for (; it != ix.refs.end() && it->first == target; ++it) refs.push_back(it->second);
+        return refs;
+    };
+    return find_remembered(m.text, m.text_size, 0x5249502D52454653ull ^ uint64_t(target - m.text), 7, is_ref, search);
 }
 
 bool in_text(const Module &m, const uint8_t *p, size_t len) {
-    return m.text && p >= m.text && p + len <= m.text + m.text_size;
+    return m.text && p >= m.text && len <= m.text_size && size_t(p - m.text) <= m.text_size - len;
 }
 
 bool in_rdata(const Module &m, const uint8_t *p, size_t len) {
-    return m.rdata && p >= m.rdata && p + len <= m.rdata + m.rdata_size;
+    return m.rdata && p >= m.rdata && len <= m.rdata_size && size_t(p - m.rdata) <= m.rdata_size - len;
 }
 
 bool function_of(const uint8_t *p, const uint8_t *&begin, size_t &len) {
@@ -164,6 +176,34 @@ bool function_of(const uint8_t *p, const uint8_t *&begin, size_t &len) {
     if (!rf) return false;
     begin = reinterpret_cast<const uint8_t *>(image + rf->BeginAddress);
     len = rf->EndAddress - rf->BeginAddress;
+    return true;
+}
+
+static const RUNTIME_FUNCTION *chain_root(const RUNTIME_FUNCTION *rf, DWORD64 image) {
+    for (int depth = 0; rf && depth < 32; depth++) {
+        auto info = reinterpret_cast<const uint8_t *>(image + rf->UnwindData);
+        if (!((info[0] >> 3) & UNW_FLAG_CHAININFO)) return rf;
+        auto parent = reinterpret_cast<const RUNTIME_FUNCTION *>(info + 4 + ((info[2] + 1) & ~1) * 2);
+        DWORD64 again = 0;
+        rf = RtlLookupFunctionEntry(image + parent->BeginAddress, &again, nullptr);
+    }
+    return nullptr;
+}
+
+bool function_span(const uint8_t *p, const uint8_t *&begin, size_t &len) {
+    DWORD64 image = 0;
+    auto rf = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(p), &image, nullptr);
+    auto root = rf ? chain_root(rf, image) : nullptr;
+    if (!root) return false;
+    auto base = reinterpret_cast<const uint8_t *>(image);
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + reinterpret_cast<const IMAGE_DOS_HEADER *>(base)->e_lfanew);
+    auto &dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+    auto table_end = reinterpret_cast<const RUNTIME_FUNCTION *>(base + dir.VirtualAddress + dir.Size);
+    DWORD end = root->EndAddress;
+    for (auto e = root + 1; e < table_end && chain_root(e, image) == root; e++) end = e->EndAddress;
+    if (rf->EndAddress > end) return false;
+    begin = base + root->BeginAddress;
+    len = end - root->BeginAddress;
     return true;
 }
 
@@ -219,6 +259,32 @@ bool hook(const char *what, const void *target, void *detour, void **original) {
     return true;
 }
 
+static bool install_in_loader = false;
+
+static std::vector<uint8_t> read_small(const std::wstring &path) {
+    std::vector<uint8_t> data;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return data;
+    LARGE_INTEGER size{};
+    DWORD got = 0;
+    if (GetFileSizeEx(f, &size) && size.QuadPart < (16 << 20)) {
+        data.resize(size_t(size.QuadPart));
+        if (!data.empty() && (!ReadFile(f, data.data(), DWORD(data.size()), &got, nullptr) || got != data.size())) data.clear();
+    }
+    CloseHandle(f);
+    return data;
+}
+
+static void write_small(const std::wstring &path, const std::vector<uint8_t> &data) {
+    std::wstring tmp = path + L".tmp";
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD put = 0;
+    bool ok = data.empty() || (WriteFile(f, data.data(), DWORD(data.size()), &put, nullptr) && put == data.size());
+    CloseHandle(f);
+    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(tmp.c_str());
+}
+
 void install() {
     enum class InstallState { Idle, Active, Failed };
     static std::mutex install_lock;
@@ -243,7 +309,17 @@ void install() {
     set_current_game(found.kind);
     Module game = load_module(found.dll);
     fb_log(SPICE_SDK_LOG_LEVEL_INFO, "game %ls (%ls)", found.dll, found.model);
+    if (!g_dry_run && found.kind == GameKind::Gitadora) {
+        if (!install_in_loader && warm_up_safe(GetCommandLineW(), GetModuleHandleW(L"unisintr.dll") != nullptr)) splash_d3d_warm_driver();
+        else fb_log(SPICE_SDK_LOG_LEVEL_INFO, "graphics driver warm-up skipped: spice still patches modules after the game loads");
+    }
     int applied = 0, total = 0;
+    ScanMemo scans;
+    std::wstring scans_path = game_cache_dir(found.kind) + L"scans.bin";
+    if (!g_dry_run) {
+        scans.adopt(read_small(scans_path));
+        scan_memo_use(&scans);
+    }
     for (auto fix : fixes_for(found.kind)) {
         total++;
         if (fix.apply(game)) {
@@ -251,11 +327,16 @@ void install() {
             fb_log(SPICE_SDK_LOG_LEVEL_INFO, "%s: on", fix.name);
         }
     }
+    if (!g_dry_run) {
+        ScanMemoStats s = scan_memo_stats();
+        scan_memo_use(nullptr);
+        fb_log(SPICE_SDK_LOG_LEVEL_MISC, "code search: %zu of %zu found from the last boot", s.hits, s.hits + s.misses);
+    }
     if (!g_dry_run) trace_install(game);
-    bool enabled = true;
-    if (!g_dry_run && MH_ApplyQueued() != MH_OK) {
-        enabled = false;
+    bool enabled = g_dry_run || MH_ApplyQueued() == MH_OK || MH_ApplyQueued() == MH_OK;
+    if (!enabled) {
         fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "hooks could not be enabled");
+        if (found.kind == GameKind::Gitadora) gd_give_up_boot();
         sdvx_loader_boot_abort();
         sdvx_pace_stop();
         iidx_pace_stop();
@@ -264,6 +345,21 @@ void install() {
     }
     if (!g_dry_run) state.store(enabled ? InstallState::Active : InstallState::Failed, std::memory_order_release);
     fb_log(SPICE_SDK_LOG_LEVEL_INFO, enabled ? "%d of %d boot fixes active" : "%d of %d boot fixes prepared, but hook activation failed", applied, total);
+    if (!g_dry_run && enabled && scans.dirty()) {
+        auto job = new std::pair<std::wstring, std::vector<uint8_t>>(scans_path, scans.blob());
+        HANDLE t = CreateThread(nullptr, 0, [](void *arg) -> DWORD {
+            auto j = static_cast<std::pair<std::wstring, std::vector<uint8_t>> *>(arg);
+            write_small(j->first, j->second);
+            delete j;
+            return 0;
+        }, job, 0, nullptr);
+        if (t) CloseHandle(t);
+        else {
+            write_small(job->first, job->second);
+            delete job;
+        }
+    }
+    if (!g_dry_run) splash_art_go();
 }
 
 static std::atomic<const char *> stall_reason{nullptr};
@@ -319,6 +415,8 @@ static DWORD WINAPI early_bootstrap(void *param) {
     std::unique_ptr<EarlyBootstrapArgs> args(static_cast<EarlyBootstrapArgs *>(param));
     if (!args || args->kind == GameKind::Unknown) return 0;
     start_tsc_early();
+    if (!GetModuleHandleW(L"d3d9.dll")) LoadLibraryW(L"d3d9.dll");
+    splash_d3d_arm();
     splash_d3d_warm_driver();
     glyph_preload_start();
     if (args->kind == GameKind::Vortex) outline_preload_start();
@@ -334,6 +432,11 @@ static DWORD WINAPI early_bootstrap(void *param) {
     }
     return 0;
 }
+static volatile LONG incomplete_boot = 0;
+
+void boot_incomplete() { InterlockedExchange(&incomplete_boot, 1); }
+
+bool boot_was_incomplete() { return incomplete_boot != 0; }
 
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
@@ -358,7 +461,15 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
         folder = folder.substr(0, folder.find_last_of(L"\\/") == std::wstring::npos ? 0 : folder.find_last_of(L"\\/"));
         GameDll loaded = find_game_dll();
         set_current_game(loaded.module ? loaded.kind : game_in_folder(folder));
-        if (current_game() != GameKind::Unknown) {
+        if (current_game() == GameKind::Gitadora) {
+            start_tsc_early();
+            gd_afp_early();
+            splash_set_theme(gitadora_theme());
+            splash_d3d_shrink_large(true);
+            splash_start();
+            splash_d3d_arm();
+            if (!loaded.module) gd_drive_early_if_known();
+        } else if (current_game() != GameKind::Unknown) {
             GameKind kind = current_game();
             splash_set_theme(kind == GameKind::Iidx ? iidx_theme() : vortex_theme());
             splash_start();
@@ -371,6 +482,7 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
         if (loaded.module) {
             late_loaded.store(true, std::memory_order_release);
             fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "loaded after the game; put spicefast.dll under Inject Early DLL Hooks (-z) for the full speedup");
+            install_in_loader = true;
             install_late_hook();
         } else {
             install_spice_side();
@@ -389,6 +501,7 @@ bool patch_iat(void **slot, void *fn, void **original) {
     *original = *slot;
     *slot = fn;
     VirtualProtect(slot, sizeof(void *), old, &old);
+    scan_memo_touch(slot, sizeof(void *));
     return true;
 }
 
@@ -466,6 +579,17 @@ bool redirect_call(const char *what, const uint8_t *call, const void *to) {
     return patch_bytes(what, call + 1, &disp, sizeof(disp));
 }
 
+bool redirect_call6(const char *what, const uint8_t *site, const void *to) {
+    if (!site || site[0] != 0xFF) return patch_bytes(what, nullptr, nullptr, 0);
+    if (g_dry_run) return patch_bytes(what, site, nullptr, 0);
+    auto thunk = near_jump(site, to);
+    if (!thunk) return patch_bytes(what, nullptr, nullptr, 0);
+    uint8_t call[6] = {0xE8, 0, 0, 0, 0, 0x90};
+    auto disp = static_cast<int32_t>(thunk - (site + 5));
+    std::memcpy(call + 1, &disp, 4);
+    return patch_bytes(what, site, call, sizeof(call));
+}
+
 bool patch_bytes(const char *what, const uint8_t *at, const void *bytes, size_t len) {
     if (!at) {
         fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "%s: code not found in this game version, skipped", what);
@@ -480,6 +604,7 @@ bool patch_bytes(const char *what, const uint8_t *at, const void *bytes, size_t 
     if (!VirtualProtect(p, len, PAGE_EXECUTE_READWRITE, &old)) return false;
     std::memcpy(p, bytes, len);
     VirtualProtect(p, len, old, &old);
+    scan_memo_touch(p, len);
     FlushInstructionCache(GetCurrentProcess(), p, len);
     return true;
 }

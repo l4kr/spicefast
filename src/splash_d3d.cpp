@@ -14,6 +14,7 @@
 #include "splash_paint.h"
 
 void fb_log(int level, const char *fmt, ...);
+double fb_uptime();
 
 using CreateExFn = HRESULT(WINAPI *)(UINT, IDirect3D9Ex **);
 using CreateDeviceExFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3D9Ex *, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS *, D3DDISPLAYMODEEX *,
@@ -22,9 +23,10 @@ using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3DDevice9 *, const RECT *,
 using PresentExFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3DDevice9Ex *, const RECT *, const RECT *, HWND, const RGNDATA *, DWORD);
 using SceneFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3DDevice9 *);
 using ChainPresentFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3DSwapChain9 *, const RECT *, const RECT *, HWND, const RGNDATA *, DWORD);
+using AddChainFn = HRESULT(STDMETHODCALLTYPE *)(IDirect3DDevice9 *, D3DPRESENT_PARAMETERS *, IDirect3DSwapChain9 **);
 
 struct Head {
-    int w = 0, h = 0;
+    int w = 0, h = 0, bw = 0, bh = 0;
     bool bar = false, ready = false, full = false, drawn = false, reached = false;
     double painted = -1;
     int painted_px = -1;
@@ -32,6 +34,7 @@ struct Head {
     std::vector<uint32_t> base, shown;
     IDirect3DTexture9 *sys = nullptr, *vid = nullptr;
     IDirect3DSurface9 *plain = nullptr;
+    IDirect3DSwapChain9 *chain = nullptr;
 };
 
 struct Vertex {
@@ -48,6 +51,7 @@ static std::atomic<IDirect3DSwapChain9 *> main_chain{nullptr};
 static std::atomic<IDirect3DDevice9Ex *> device{nullptr};
 static IDirect3DStateBlock9 *state = nullptr;
 static bool threaded = false;
+static std::atomic<bool> shrink_large{false};
 static std::atomic<bool> active{false}, done{false}, release_pending{false}, in_scene{false};
 static std::vector<Head> heads;
 static double progress = 0;
@@ -66,7 +70,8 @@ static CreateDeviceExFn device_ex_orig;
 static PresentFn present_orig;
 static PresentExFn present_ex_orig;
 static SceneFn begin_orig, end_orig;
-static ChainPresentFn chain_present_orig;
+static ChainPresentFn chain_present_orig, extra_present_orig;
+static AddChainFn add_chain_orig;
 
 #ifdef SPICEFAST_RECORD
 #include "d3d_record.h"
@@ -127,6 +132,7 @@ static void release_locked() {
         drop(h.sys);
         drop(h.vid);
         drop(h.plain);
+        drop(h.chain);
     }
     heads.clear();
     drop(state);
@@ -182,7 +188,7 @@ static bool upload(IDirect3DDevice9Ex *dev, Head &h) {
 
 static void draw(IDirect3DDevice9Ex *dev, Head &h, IDirect3DSurface9 *target) {
     dev->SetRenderTarget(0, target);
-    D3DVIEWPORT9 vp{0, 0, DWORD(h.w), DWORD(h.h), 0.0f, 1.0f};
+    D3DVIEWPORT9 vp{0, 0, DWORD(h.bw), DWORD(h.bh), 0.0f, 1.0f};
     dev->SetViewport(&vp);
     dev->SetVertexShader(nullptr);
     dev->SetPixelShader(nullptr);
@@ -205,13 +211,14 @@ static void draw(IDirect3DDevice9Ex *dev, Head &h, IDirect3DSurface9 *target) {
     dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
     dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
     dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
-    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    D3DTEXTUREFILTERTYPE filter = h.bw == h.w && h.bh == h.h ? D3DTEXF_POINT : D3DTEXF_LINEAR;
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, filter);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, filter);
     dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
     dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
     dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
     dev->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
-    float w = float(h.w) - 0.5f, hh = float(h.h) - 0.5f;
+    float w = float(h.bw) - 0.5f, hh = float(h.bh) - 0.5f;
     Vertex v[4] = {{-0.5f, -0.5f, 0, 1, 0, 0}, {w, -0.5f, 0, 1, 1, 0}, {-0.5f, hh, 0, 1, 0, 1}, {w, hh, 0, 1, 1, 1}};
     if (SUCCEEDED(begin_orig(dev))) {
         dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(Vertex));
@@ -226,6 +233,10 @@ static bool uploaded(IDirect3DDevice9Ex *dev) {
     return any;
 }
 
+static HRESULT back_buffer(IDirect3DDevice9Ex *dev, const Head &h, UINT i, IDirect3DSurface9 **bb) {
+    return h.chain ? h.chain->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, bb) : dev->GetBackBuffer(i, 0, D3DBACKBUFFER_TYPE_MONO, bb);
+}
+
 static bool copy_locked() {
     IDirect3DDevice9Ex *dev = device;
     if (alpha != 255 || !uploaded(dev)) return false;
@@ -233,21 +244,26 @@ static bool copy_locked() {
     for (UINT i = 0; i < heads.size(); i++) {
         Head &h = heads[i];
         IDirect3DSurface9 *bb = nullptr;
-        if (!h.ready || !h.plain || FAILED(dev->GetBackBuffer(i, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) continue;
+        if (h.chain || !h.ready || !h.plain || FAILED(dev->GetBackBuffer(i, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) continue;
         D3DSURFACE_DESC desc;
-        if (SUCCEEDED(bb->GetDesc(&desc)) && int(desc.Width) == h.w && int(desc.Height) == h.h && SUCCEEDED(dev->StretchRect(h.plain, nullptr, bb, nullptr, D3DTEXF_NONE)))
+        if (SUCCEEDED(bb->GetDesc(&desc)) && int(desc.Width) == h.bw && int(desc.Height) == h.bh &&
+            SUCCEEDED(dev->StretchRect(h.plain, nullptr, bb, nullptr, h.bw == h.w && h.bh == h.h ? D3DTEXF_NONE : D3DTEXF_LINEAR)))
             drew = h.drawn = true;
         bb->Release();
     }
     return drew;
 }
 
-static void presented_locked(HRESULT hr) {
+constexpr int no_heads = -2, device_heads = -1;
+
+static void presented_locked(HRESULT hr, int scope) {
     if (SUCCEEDED(hr) && active) {
         if (last_frame) longest_gap = std::max(longest_gap, since(last_frame));
         last_frame = ticks();
     }
-    for (auto &h : heads) {
+    for (UINT i = 0; i < heads.size(); i++) {
+        Head &h = heads[i];
+        if (scope == no_heads || (scope == device_heads ? h.chain != nullptr : int(i) != scope)) continue;
         if (h.drawn && SUCCEEDED(hr)) h.reached = true;
         h.drawn = false;
     }
@@ -265,11 +281,11 @@ static bool render_locked(int only) {
     bool drew = false;
     for (UINT i = 0; i < heads.size(); i++) {
         Head &h = heads[i];
-        if ((only >= 0 && int(i) != only) || !h.ready || !h.vid) continue;
+        if ((only >= 0 && int(i) != only) || (only < 0 && h.chain) || !h.ready || !h.vid) continue;
         IDirect3DSurface9 *bb = nullptr;
-        if (FAILED(dev->GetBackBuffer(i, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) continue;
+        if (FAILED(back_buffer(dev, h, i, &bb))) continue;
         D3DSURFACE_DESC desc;
-        if (SUCCEEDED(bb->GetDesc(&desc)) && int(desc.Width) == h.w && int(desc.Height) == h.h) {
+        if (SUCCEEDED(bb->GetDesc(&desc)) && int(desc.Width) == h.bw && int(desc.Height) == h.bh) {
             draw(dev, h, bb);
             drew = h.drawn = true;
         }
@@ -289,6 +305,10 @@ static bool render_locked(int only) {
 static int chain_head_locked(IDirect3DSwapChain9 *chain) {
     int found = -1;
     for (UINT i = 0; i < heads.size() && found < 0; i++) {
+        if (heads[i].chain) {
+            if (heads[i].chain == chain) found = int(i);
+            continue;
+        }
         IDirect3DSwapChain9 *c = nullptr;
         if (SUCCEEDED(device.load()->GetSwapChain(i, &c)) && c) {
             if (c == chain) found = int(i);
@@ -298,23 +318,30 @@ static int chain_head_locked(IDirect3DSwapChain9 *chain) {
     return found;
 }
 
-static void before_present(IDirect3DDevice9 *self, IDirect3DSwapChain9 *chain) {
-    if (ours || self != static_cast<IDirect3DDevice9 *>(device.load())) return;
-    std::lock_guard<std::mutex> g(gate);
-    if (self != static_cast<IDirect3DDevice9 *>(device.load())) return;
-    if (release_pending) {
-        release_locked();
-        return;
-    }
-    int only = chain ? chain_head_locked(chain) : -1;
-    if (chain && only < 0) return;
-    if (render_locked(only)) covered++;
-    last_game = ticks();
+static bool extra_chain_locked(IDirect3DSwapChain9 *chain) {
+    for (auto &h : heads)
+        if (chain && h.chain == chain) return true;
+    return false;
 }
 
-static void after_present(HRESULT hr) {
+static int before_present(IDirect3DDevice9 *self, IDirect3DSwapChain9 *chain) {
+    if (ours) return no_heads;
     std::lock_guard<std::mutex> g(gate);
-    presented_locked(hr);
+    if (!device.load() || (self != static_cast<IDirect3DDevice9 *>(device.load()) && !extra_chain_locked(chain))) return no_heads;
+    if (release_pending) {
+        release_locked();
+        return no_heads;
+    }
+    int only = chain ? chain_head_locked(chain) : device_heads;
+    if (chain && only < 0) return no_heads;
+    if (render_locked(only)) covered++;
+    if (only < 0 || !heads[only].chain) last_game = ticks();
+    return only;
+}
+
+static void after_present(HRESULT hr, int scope) {
+    std::lock_guard<std::mutex> g(gate);
+    presented_locked(hr, scope);
 }
 
 static bool should_throttle_present(bool observe, int head_idx, DWORD flags) {
@@ -343,7 +370,7 @@ static HRESULT STDMETHODCALLTYPE present_hook(IDirect3DDevice9 *self, const RECT
         return present_orig(self, src, dst, wnd, dirty);
     }
     if (should_throttle_present(false, -1, 0)) return D3D_OK;
-    before_present(self, nullptr);
+    int scope = before_present(self, nullptr);
     record(self, nullptr);
     ours = true;
     HRESULT hr = present_orig(self, src, dst, wnd, dirty);
@@ -351,7 +378,7 @@ static HRESULT STDMETHODCALLTYPE present_hook(IDirect3DDevice9 *self, const RECT
     LONGLONG now_t = ticks();
     last_throttled_present[0].store(now_t, std::memory_order_relaxed);
     last_throttled_present[1].store(now_t, std::memory_order_relaxed);
-    after_present(hr);
+    after_present(hr, scope);
     return hr;
 }
 
@@ -362,7 +389,7 @@ static HRESULT STDMETHODCALLTYPE present_ex_hook(IDirect3DDevice9Ex *self, const
         return present_ex_orig(self, src, dst, wnd, dirty, flags);
     }
     if (should_throttle_present(false, -1, flags)) return D3D_OK;
-    before_present(self, nullptr);
+    int scope = before_present(self, nullptr);
     record(self, nullptr);
     ours = true;
     HRESULT hr = present_ex_orig(self, src, dst, wnd, dirty, flags);
@@ -370,7 +397,7 @@ static HRESULT STDMETHODCALLTYPE present_ex_hook(IDirect3DDevice9Ex *self, const
     LONGLONG now_t = ticks();
     last_throttled_present[0].store(now_t, std::memory_order_relaxed);
     last_throttled_present[1].store(now_t, std::memory_order_relaxed);
-    after_present(hr);
+    after_present(hr, scope);
     return hr;
 }
 
@@ -410,7 +437,7 @@ static HRESULT STDMETHODCALLTYPE chain_present_hook(IDirect3DSwapChain9 *self, c
         owner->Release();
         return D3D_OK;
     }
-    before_present(owner, self);
+    int scope = before_present(owner, self);
     record(owner, self);
     owner->Release();
     ours = true;
@@ -419,8 +446,52 @@ static HRESULT STDMETHODCALLTYPE chain_present_hook(IDirect3DSwapChain9 *self, c
     double exit_s = observe ? qpc_seconds() : 0.0;
     ours = false;
     if (head_idx == 0 || head_idx == 1) last_throttled_present[head_idx].store(ticks(), std::memory_order_relaxed);
-    after_present(hr);
+    after_present(hr, scope);
     if (observe) obs_fn(main_device.load(std::memory_order_acquire), self, enter_s, exit_s, hr);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE extra_present_hook(IDirect3DSwapChain9 *self, const RECT *src, const RECT *dst, HWND wnd, const RGNDATA *dirty, DWORD flags) {
+    if (ours || !device.load()) return extra_present_orig(self, src, dst, wnd, dirty, flags);
+    int scope = before_present(nullptr, self);
+    ours = true;
+    HRESULT hr = extra_present_orig(self, src, dst, wnd, dirty, flags);
+    ours = false;
+    after_present(hr, scope);
+    return hr;
+}
+
+static bool touch_window(HWND w) {
+    wchar_t title[16] = L"";
+    return w && InternalGetWindowText(w, title, 16) && std::wcscmp(title, L"SMALL") == 0;
+}
+
+static bool patch_slot(void **slot, void *fn, void **orig);
+
+static void add_touch_head(IDirect3DSwapChain9 *chain, const D3DPRESENT_PARAMETERS &pp) {
+    void **slot = &vtable(chain)[3];
+    bool ours_already = *slot == reinterpret_cast<void *>(chain_present_hook) || *slot == reinterpret_cast<void *>(extra_present_hook);
+    if (!ours_already && extra_present_orig) return;
+    if (!ours_already &&
+        !patch_slot(slot, reinterpret_cast<void *>(extra_present_hook), reinterpret_cast<void **>(&extra_present_orig)))
+        return;
+    std::lock_guard<std::mutex> g(gate);
+    if (!active || heads.size() != 1) return;
+    Head h;
+    h.bw = h.w = int(pp.BackBufferWidth);
+    h.bh = h.h = int(pp.BackBufferHeight);
+    if (h.w <= 0 || h.h <= 0) return;
+    chain->AddRef();
+    h.chain = chain;
+    heads.push_back(std::move(h));
+    fb_log(SPICE_SDK_LOG_LEVEL_MISC, "loading screen also drawn inside the game's touch screen");
+}
+
+static HRESULT STDMETHODCALLTYPE add_chain_hook(IDirect3DDevice9 *self, D3DPRESENT_PARAMETERS *pp, IDirect3DSwapChain9 **out) {
+    HRESULT hr = add_chain_orig(self, pp, out);
+    if (SUCCEEDED(hr) && pp && out && *out && !done && self == static_cast<IDirect3DDevice9 *>(device.load()) &&
+        (touch_window(pp->hDeviceWindow) || (pp->BackBufferWidth == 800 && pp->BackBufferHeight == 1280)))
+        add_touch_head(*out, *pp);
     return hr;
 }
 
@@ -443,7 +514,7 @@ static bool patch_slot(void **slot, void *fn, void **orig) {
     DWORD old;
     if (!VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old)) return false;
     *orig = *slot;
-    *slot = fn;
+    InterlockedExchangePointer(slot, fn);
     VirtualProtect(slot, sizeof(void *), old, &old);
     return true;
 }
@@ -457,7 +528,8 @@ static bool hook_device(IDirect3DDevice9Ex *dev) {
     bool ok = patch_slot(&vt[17], reinterpret_cast<void *>(present_hook), reinterpret_cast<void **>(&present_orig)) &&
               patch_slot(&vt[121], reinterpret_cast<void *>(present_ex_hook), reinterpret_cast<void **>(&present_ex_orig)) &&
               patch_slot(&vt[41], reinterpret_cast<void *>(begin_hook), reinterpret_cast<void **>(&begin_orig)) &&
-              patch_slot(&vt[42], reinterpret_cast<void *>(end_hook), reinterpret_cast<void **>(&end_orig));
+              patch_slot(&vt[42], reinterpret_cast<void *>(end_hook), reinterpret_cast<void **>(&end_orig)) &&
+              patch_slot(&vt[13], reinterpret_cast<void *>(add_chain_hook), reinterpret_cast<void **>(&add_chain_orig));
     IDirect3DSwapChain9 *chain = nullptr;
     if (ok && SUCCEEDED(dev->GetSwapChain(0, &chain)) && chain) {
         ok = patch_slot(&vtable(chain)[3], reinterpret_cast<void *>(chain_present_hook), reinterpret_cast<void **>(&chain_present_orig));
@@ -486,8 +558,11 @@ bool splash_d3d_attach(IDirect3DDevice9Ex *dev, bool multithreaded) {
         bb->Release();
         if (!ok) break;
         Head h;
-        h.w = int(desc.Width);
-        h.h = int(desc.Height);
+        h.bw = int(desc.Width);
+        h.bh = int(desc.Height);
+        SIZE drawn = overlay_size(h.bw, h.bh, shrink_large);
+        h.w = int(drawn.cx);
+        h.h = int(drawn.cy);
         h.bar = i == 0;
         heads.push_back(std::move(h));
     }
@@ -544,15 +619,25 @@ void splash_d3d_show(double p, uint8_t a, const wchar_t *text) {
     if (copy_locked()) {
         record(dev, nullptr);
         HRESULT hr = present_orig(dev, nullptr, nullptr, nullptr, nullptr);
-        presented_locked(hr);
+        presented_locked(hr, device_heads);
         if (SUCCEEDED(hr)) self_count++;
     }
     ours = false;
 }
 
+static thread_local bool warming = false;
+static std::atomic<bool> warm_started{false}, warm_held{false};
+static std::atomic<HANDLE> warm_done{nullptr};
+static std::atomic<HANDLE> warm_created{nullptr};
+
+static void warm_creation_over() {
+    if (HANDLE c = warm_created.load()) SetEvent(c);
+}
+
 void splash_d3d_close() {
     throttle_present.store(false, std::memory_order_release);
     done = true;
+    if (HANDLE w = warm_done.load()) SetEvent(w);
     std::lock_guard<std::mutex> g(gate);
     if (!active) return;
     active = false;
@@ -589,22 +674,50 @@ void splash_d3d_set_observer(const PresentObserver &obs) {
     if (obs.on_device && cur) obs.on_device(cur);
 }
 
-static std::atomic<DWORD> warm_tid{0};
-static std::atomic<bool> warm_held{false};
-static HANDLE warm_done = nullptr;
+bool splash_d3d_warm_holding() { return warm_held; }
 
-static DWORD WINAPI warm_driver(void *) {
-    warm_tid = GetCurrentThreadId();
-    LONGLONG start = ticks();
-    HMODULE d3d9 = GetModuleHandleW(L"d3d9.dll");
-    if (!d3d9) d3d9 = LoadLibraryW(L"d3d9.dll");
-    if (!d3d9) return 0;
-    splash_d3d_arm();
-    CreateExFn create = create_ex_orig ? create_ex_orig : reinterpret_cast<CreateExFn>(GetProcAddress(d3d9, "Direct3DCreate9Ex"));
-    if (!create) return 0;
+struct DllNote {
+    ULONG flags;
+    const void *full_name;
+    const void *base_name;
+    void *base;
+    ULONG size;
+};
+using NoteFn = VOID(CALLBACK *)(ULONG, const DllNote *, void *);
+using RegisterNoteFn = LONG(NTAPI *)(ULONG, NoteFn, void *, void **);
+using UnregisterNoteFn = LONG(NTAPI *)(void *);
+using AddRefDllFn = LONG(NTAPI *)(ULONG, void *);
+static AddRefDllFn add_ref_dll = nullptr;
+
+static VOID CALLBACK pin_loaded(ULONG reason, const DllNote *note, void *) {
+    if (reason == 1 && warming && note && add_ref_dll) add_ref_dll(1, note->base);
+}
+
+static DWORD warm_with(void *create);
+
+static DWORD WINAPI warm_driver(void *create) {
+    warming = true;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto reg = reinterpret_cast<RegisterNoteFn>(GetProcAddress(ntdll, "LdrRegisterDllNotification"));
+    auto unreg = reinterpret_cast<UnregisterNoteFn>(GetProcAddress(ntdll, "LdrUnregisterDllNotification"));
+    add_ref_dll = reinterpret_cast<AddRefDllFn>(GetProcAddress(ntdll, "LdrAddRefDll"));
+    void *cookie = nullptr;
+    if (!reg || !unreg || !add_ref_dll || reg(0, pin_loaded, nullptr, &cookie) != 0) {
+        warm_creation_over();
+        return 0;
+    }
+    DWORD r = warm_with(create);
+    warm_creation_over();
+    unreg(cookie);
+    return r;
+}
+
+static DWORD warm_with(void *create) {
+    HANDLE done = warm_done.load();
+    double start = fb_uptime();
     IDirect3D9Ex *d3d = nullptr;
-    if (FAILED(create(D3D_SDK_VERSION, &d3d)) || !d3d) return 0;
-    HWND wnd = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 1, 1, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    if (FAILED(reinterpret_cast<HRESULT(WINAPI *)(UINT, IDirect3D9Ex **)>(create)(D3D_SDK_VERSION, &d3d)) || !d3d) return 0;
+    HWND wnd = GetDesktopWindow();
     D3DPRESENT_PARAMETERS pp{};
     pp.Windowed = TRUE;
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
@@ -612,29 +725,27 @@ static DWORD WINAPI warm_driver(void *) {
     pp.BackBufferHeight = 1;
     pp.hDeviceWindow = wnd;
     IDirect3DDevice9Ex *dev = nullptr;
-    if (wnd && WaitForSingleObject(warm_done, 0) != WAIT_OBJECT_0 &&
-        SUCCEEDED(d3d->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, wnd, D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE, &pp, nullptr, &dev)))
+    bool made = wnd && !::done && WaitForSingleObject(done, 0) != WAIT_OBJECT_0 &&
+                SUCCEEDED(d3d->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, wnd, D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE | D3DCREATE_NOWINDOWCHANGES, &pp, nullptr, &dev));
+    warm_creation_over();
+    if (made) {
         warm_held = true;
-    if (warm_held) fb_log(SPICE_SDK_LOG_LEVEL_INFO, "graphics driver loaded ahead of the game in %.2fs", since(start));
-    ULONGLONG until = GetTickCount64() + 30000;
-    for (ULONGLONG t = GetTickCount64(); t < until; t = GetTickCount64()) {
-        if (MsgWaitForMultipleObjects(1, &warm_done, FALSE, static_cast<DWORD>(until - t), QS_ALLINPUT) != WAIT_OBJECT_0 + 1) break;
-        MSG m;
-        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "graphics driver loaded ahead of the game, %.2fs to %.2fs", start, fb_uptime());
+        if (!::done) WaitForSingleObject(done, 30000);
+        dev->Release();
     }
-    if (dev) dev->Release();
     d3d->Release();
-    if (wnd) DestroyWindow(wnd);
     warm_held = false;
     return 0;
 }
 
 static HRESULT STDMETHODCALLTYPE device_ex_hook(IDirect3D9Ex *self, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags, D3DPRESENT_PARAMETERS *pp,
                                                 D3DDISPLAYMODEEX *modes, IDirect3DDevice9Ex **out) {
-    if (GetCurrentThreadId() == warm_tid) return device_ex_orig(self, adapter, type, focus, flags, pp, modes, out);
+    if (warming) return device_ex_orig(self, adapter, type, focus, flags, pp, modes, out);
+    if (HANDLE c = warm_created.load()) WaitForSingleObject(c, 3000);
     HRESULT hr = device_ex_orig(self, adapter, type, focus, flags, pp, modes, out);
-    if (SUCCEEDED(hr) && warm_done) SetEvent(warm_done);
-    if (SUCCEEDED(hr) && out && *out && pp && (GetModuleHandleW(L"soundvoltex.dll") || GetModuleHandleW(L"bm2dx.dll"))) {
+    if (HANDLE done = warm_done.load()) SetEvent(done);
+    if (SUCCEEDED(hr) && out && *out && pp && (GetModuleHandleW(L"soundvoltex.dll") || GetModuleHandleW(L"bm2dx.dll") || GetModuleHandleW(L"gdxg.dll"))) {
         IDirect3DSwapChain9 *chain = nullptr;
         if (SUCCEEDED((*out)->GetSwapChain(0, &chain)) && chain) {
             main_chain.store(chain, std::memory_order_release);
@@ -656,18 +767,40 @@ static HRESULT STDMETHODCALLTYPE device_ex_hook(IDirect3D9Ex *self, UINT adapter
 
 static HRESULT WINAPI create_ex_hook(UINT version, IDirect3D9Ex **out) {
     HRESULT hr = create_ex_orig(version, out);
-    static std::atomic<bool> hooked{false};
-    if (SUCCEEDED(hr) && out && *out && !hooked.exchange(true))
-        patch_slot(&vtable(*out)[20], reinterpret_cast<void *>(device_ex_hook), reinterpret_cast<void **>(&device_ex_orig));
+    static std::once_flag hooked;
+    if (SUCCEEDED(hr) && out && *out)
+        std::call_once(hooked, [&] { patch_slot(&vtable(*out)[20], reinterpret_cast<void *>(device_ex_hook), reinterpret_cast<void **>(&device_ex_orig)); });
     return hr;
 }
 
+void splash_d3d_shrink_large(bool on) { shrink_large = on; }
+
+static bool system_d3d9(HMODULE d3d9) {
+    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    UINT n = GetSystemDirectoryW(dir, MAX_PATH);
+    DWORD m = GetModuleFileNameW(d3d9, path, MAX_PATH);
+    return n && n < MAX_PATH && m && m < MAX_PATH && m > n && _wcsnicmp(path, dir, n) == 0 && path[n] == L'\\' && _wcsicmp(path + n + 1, L"d3d9.dll") == 0;
+}
+
 void splash_d3d_warm_driver() {
-    static std::atomic<bool> started{false};
-    if (done || started.exchange(true)) return;
-    warm_done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!warm_done) return;
-    if (HANDLE t = CreateThread(nullptr, 0, warm_driver, nullptr, 0, nullptr)) CloseHandle(t);
+    HMODULE d3d9 = GetModuleHandleW(L"d3d9.dll");
+    if (!d3d9 || !system_d3d9(d3d9)) {
+        if (!warm_started) fb_log(SPICE_SDK_LOG_LEVEL_INFO, "graphics driver warm-up skipped: %s", d3d9 ? "Direct3D 9 is not Windows' own" : "Direct3D 9 is not loaded yet");
+        return;
+    }
+    void *create = create_ex_orig ? reinterpret_cast<void *>(create_ex_orig) : reinterpret_cast<void *>(GetProcAddress(d3d9, "Direct3DCreate9Ex"));
+    if (!create || done || warm_started.exchange(true)) return;
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE created = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!done || !created) {
+        if (done) CloseHandle(done);
+        if (created) CloseHandle(created);
+        return;
+    }
+    warm_created = created;
+    warm_done = done;
+    if (HANDLE t = CreateThread(nullptr, 0, warm_driver, create, 0, nullptr)) CloseHandle(t);
+    else warm_creation_over();
 }
 
 void splash_d3d_arm() {

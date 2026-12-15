@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "fixes.h"
+#include "xml_cache_rule.h"
 #include "spicesdk.h"
 
 using LoadFn = void *(__cdecl *)(const char *path, uint32_t flags, void *buf, uint32_t size);
@@ -71,7 +72,12 @@ static std::mutex lock;
 static std::set<std::string> converting;
 
 static bool is_others_path(const char *path) {
+    if (path && current_game() == GameKind::Gitadora) return big_xml_dir(path);
     return path && (std::strncmp(path, "/data/others/", 13) == 0 || std::strncmp(path, "data/others/", 12) == 0);
+}
+
+static uint32_t xml_floor(const std::string &path) {
+    return current_game() == GameKind::Gitadora ? big_xml_min_size(path.c_str()) : 64u << 10;
 }
 
 static std::string normalize_others(const char *path) {
@@ -211,10 +217,10 @@ static bool cacheable(const char *path, AvsStat &st, std::string &key_path) {
     }
     if (!is_others_path(path) || !fs_open) return false;
     key_path = normalize_others(path);
-    if (lstat(key_path.c_str(), &st) <= 0 || st.filesize < (64u << 10)) return false;
+    if (lstat(key_path.c_str(), &st) <= 0 || st.filesize < xml_floor(key_path)) return false;
     uint64_t hash = 0;
     uint32_t size = 0;
-    if (!content_key(key_path, st, hash, size) || size < (64u << 10)) return false;
+    if (!content_key(key_path, st, hash, size) || size < xml_floor(key_path)) return false;
     {
         std::lock_guard<std::mutex> g(lock);
         seen_others.insert(key_path);
@@ -299,7 +305,7 @@ static int __cdecl memsize_hook(void *reader, int file, DWORD *a, DWORD *b, DWOR
         have_rec = ReadFile(f, &rec, sizeof(rec), &got, nullptr) && got == sizeof(rec) && rec.magic == magic && rec.present == present;
         CloseHandle(f);
     }
-    if (!verify_all && have_rec && have_key && size >= (64u << 10) && rec.filesize == size && rec.mtime == hash) {
+    if (!verify_all && have_rec && have_key && size >= xml_floor(path) && rec.filesize == size && rec.mtime == hash) {
         if (a) *a = rec.a;
         if (b) *b = rec.b;
         if (c) *c = rec.c;
@@ -318,7 +324,7 @@ static int __cdecl memsize_hook(void *reader, int file, DWORD *a, DWORD *b, DWOR
             content_keys[path] = {hash, size, cur_st.mtime, cur_st.filesize};
         }
     }
-    if (!have_key || size < (64u << 10)) return r;
+    if (!have_key || size < xml_floor(path)) return r;
     SizeRecord now{};
     now.magic = magic;
     now.filesize = size;
@@ -582,9 +588,8 @@ static bool apply(const Module &game) {
     tls = TlsAlloc();
     if (tls == TLS_OUT_OF_INDEXES) return hook("property cache", nullptr, nullptr, nullptr);
     verify_all = GetFileAttributesW((dir + L"verify").c_str()) != INVALID_FILE_ATTRIBUTES;
-    if (!fs_read || !open_slot || !close_slot || !memsize_slot) {
-        fs_open = nullptr;
-    } else {
+    if (!fs_read || !fs_close) fs_open = nullptr;
+    if (fs_open && open_slot && close_slot && memsize_slot) {
         patch_iat(open_slot, reinterpret_cast<void *>(open_hook), reinterpret_cast<void **>(&open_orig));
         patch_iat(close_slot, reinterpret_cast<void *>(close_hook), reinterpret_cast<void **>(&close_orig));
         patch_iat(memsize_slot, reinterpret_cast<void *>(memsize_hook), reinterpret_cast<void **>(&memsize_orig));

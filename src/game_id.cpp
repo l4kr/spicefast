@@ -14,6 +14,7 @@ struct Known {
 const Known known[] = {
     {GameKind::Vortex, L"soundvoltex.dll", L"KFC"},
     {GameKind::Iidx, L"bm2dx.dll", L"LDJ"},
+    {GameKind::Gitadora, L"gdxg.dll", L"M32"},
 };
 
 std::atomic<GameKind> running{GameKind::Unknown};

@@ -24,6 +24,8 @@ void fb_log(int, const char *fmt, ...) {
     std::printf("\n");
 }
 
+double fb_uptime() { return GetTickCount64() / 1000.0; }
+
 static const uint32_t art = 0xc03020;
 
 static uint32_t on_screen(IDirect3DDevice9Ex *dev, int w, int h) {

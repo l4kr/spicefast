@@ -4,87 +4,41 @@
 #include <cstring>
 #include <map>
 #include <mutex>
-#include <vector>
 
 #include "MinHook.h"
 #include "fixes.h"
 #include "spicesdk.h"
 #include "splash_d3d.h"
+#include "thread_snaps.h"
 #include "std_relay.h"
 
-using NextThreadFn = LONG(NTAPI *)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
 using SnapFn = HANDLE(WINAPI *)(DWORD, DWORD);
 using ThreadIterFn = BOOL(WINAPI *)(HANDLE, LPTHREADENTRY32);
 using LoadWFn = HMODULE(WINAPI *)(LPCWSTR);
 using LoadAFn = HMODULE(WINAPI *)(LPCSTR);
 
-static NextThreadFn next_thread;
 static SnapFn snap_orig;
 static ThreadIterFn first_orig, next_orig;
 static LoadWFn loadw_orig;
 static LoadAFn loada_orig;
 
-struct Snapshot {
-    std::vector<DWORD> threads;
-    size_t next = 0;
-};
-
-static std::mutex lock;
-static std::map<HANDLE, Snapshot> snapshots;
-
-static std::vector<DWORD> own_threads() {
-    std::vector<DWORD> ids;
-    HANDLE cur = nullptr, nxt = nullptr;
-    while (next_thread(GetCurrentProcess(), cur, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &nxt) >= 0) {
-        if (cur) CloseHandle(cur);
-        cur = nxt;
-        ids.push_back(GetThreadId(cur));
-    }
-    if (cur) CloseHandle(cur);
-    return ids;
-}
+static ThreadSnaps snaps;
 
 static HANDLE WINAPI snap_hook(DWORD flags, DWORD pid) {
     if (flags == TH32CS_SNAPTHREAD) {
         HANDLE h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (h) {
-            Snapshot s;
-            s.threads = own_threads();
-            std::lock_guard<std::mutex> g(lock);
-            snapshots[h] = std::move(s);
-            return h;
+            if (snaps.open(h)) return h;
+            CloseHandle(h);
         }
     }
     HANDLE h = snap_orig(flags, pid);
-    if (h != INVALID_HANDLE_VALUE) {
-        std::lock_guard<std::mutex> g(lock);
-        snapshots.erase(h);
-    }
+    if (h != INVALID_HANDLE_VALUE) snaps.forget(h);
     return h;
 }
 
 static BOOL step(HANDLE h, LPTHREADENTRY32 te, bool restart, bool &ours) {
-    std::lock_guard<std::mutex> g(lock);
-    auto it = snapshots.find(h);
-    ours = it != snapshots.end();
-    if (!ours) return FALSE;
-    auto &s = it->second;
-    if (restart) s.next = 0;
-    if (!te || te->dwSize < sizeof(THREADENTRY32)) {
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (s.next >= s.threads.size()) {
-        SetLastError(ERROR_NO_MORE_FILES);
-        return FALSE;
-    }
-    te->cntUsage = 0;
-    te->th32ThreadID = s.threads[s.next++];
-    te->th32OwnerProcessID = GetCurrentProcessId();
-    te->tpBasePri = THREAD_PRIORITY_NORMAL + 8;
-    te->tpDeltaPri = 0;
-    te->dwFlags = 0;
-    return TRUE;
+    return snaps.step(h, te, restart, ours);
 }
 
 static BOOL WINAPI first_hook(HANDLE h, LPTHREADENTRY32 te) {
@@ -282,7 +236,7 @@ static void library_loaded(HMODULE m) {
     relay_console();
     install_tsc();
     splash_d3d_arm();
-    if (GetModuleHandleW(L"d3d9.dll")) splash_d3d_warm_driver();
+    if ((current_game() == GameKind::Vortex || current_game() == GameKind::Iidx) && GetModuleHandleW(L"d3d9.dll")) splash_d3d_warm_driver();
     SetLastError(err);
     game_loaded(m);
 }
@@ -318,11 +272,10 @@ void install_late_hook() {
 
 void install_spice_side() {
     Module exe = load_module(nullptr);
-    next_thread = reinterpret_cast<NextThreadFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtGetNextThread"));
     auto snap = find_iat_slot(exe, "KERNEL32.dll", "CreateToolhelp32Snapshot");
     auto first = find_iat_slot(exe, "KERNEL32.dll", "Thread32First");
     auto next = find_iat_slot(exe, "KERNEL32.dll", "Thread32Next");
-    if (next_thread && snap && first && next &&
+    if (snaps.ready() && snap && first && next &&
         patch_iat(first, reinterpret_cast<void *>(first_hook), reinterpret_cast<void **>(&first_orig)) &&
         patch_iat(next, reinterpret_cast<void *>(next_hook), reinterpret_cast<void **>(&next_orig)) &&
         patch_iat(snap, reinterpret_cast<void *>(snap_hook), reinterpret_cast<void **>(&snap_orig))) {

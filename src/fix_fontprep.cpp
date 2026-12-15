@@ -88,7 +88,11 @@ DWORD WINAPI prepare(void *) {
         HANDLE h = nullptr;
         DWORD count = 0;
         if (ok[i]) h = ::AddFontMemResourceEx(files[i].data(), DWORD(files[i].size()), nullptr, &count);
-        if (!prep.provide(i, std::move(files[i]), h, count) && h) RemoveFontMemResourceEx(h);
+        if (h) glyph_fonts_changed();
+        if (!prep.provide(i, std::move(files[i]), h, count) && h) {
+            RemoveFontMemResourceEx(h);
+            glyph_fonts_changed();
+        }
     }
     ready_at.store(fb_uptime(), std::memory_order_release);
     return 0;
@@ -113,13 +117,15 @@ void start_prep_early(const std::wstring &dir) {
 
 HANDLE WINAPI add_font(PVOID data, DWORD size, PVOID reserved, DWORD *count) {
     if (data && size && !done) {
-        prep.seen(data, size);
         uint32_t n = 0;
-        if (void *h = reserved ? nullptr : prep.claim(data, size, &n, 3000)) {
+        uint64_t known = 0;
+        if (void *h = reserved ? nullptr : prep.claim(data, size, &n, 3000, &known)) {
+            prep.seen(data, size, known);
             InterlockedIncrement(&claimed);
             if (count) *count = n;
             return h;
         }
+        prep.seen(data, size);
         InterlockedIncrement(&by_game);
     }
     return real_add(data, size, reserved, count);
@@ -129,7 +135,7 @@ std::wstring where_is(const FontSeen &call) {
     for (auto &f : expected)
         if (f.size == call.size && f.hash == call.hash) return f.path;
     std::wstring found;
-    const wchar_t *dirs[] = {L"data\\font\\", L"data\\graphics\\font\\", L"data\\others\\"};
+    const wchar_t *dirs[] = {L"data\\font\\", L"data\\graphics\\font\\", L"data\\others\\", L"data\\product\\font\\"};
     for (const wchar_t *sub : dirs) {
         if (!found.empty()) break;
         WIN32_FIND_DATAW fd;
@@ -177,23 +183,29 @@ std::vector<FontSeen> discover_fonts(const Module &game, void **slot) {
         }
     }
     if (!fn || fn_len < 32) return out;
-    uint32_t table_rva = 0;
+    uint32_t table_rva = 0, lea_rva = 0;
     size_t count = 0;
     for (size_t i = 0; i + 8 <= fn_len; i++) {
         if (fn[i] == 0x48 && fn[i + 1] == 0x8B && fn[i + 2] == 0x8C && fn[i + 3] == 0x2B) {
             std::memcpy(&table_rva, fn + i + 4, 4);
         }
-        if (fn[i] == 0x48 && fn[i + 1] == 0x83 && fn[i + 2] == 0xFB && fn[i + 3] >= 8 && (fn[i + 3] % 8) == 0) {
+        if (fn[i] == 0x4C && fn[i + 1] == 0x8D && (fn[i + 2] & 0xC7) == 0x05) {
+            auto at = rel32_target(fn + i, 3, 7);
+            if (in_rdata(game, at, 8)) lea_rva = uint32_t(at - game.base);
+        }
+        if (fn[i] == 0x48 && fn[i + 1] == 0x83 && (fn[i + 2] == 0xFB || fn[i + 2] == 0xFE) && fn[i + 3] >= 8 && (fn[i + 3] % 8) == 0) {
             count = fn[i + 3] / 8;
         }
     }
+    if (!table_rva) table_rva = lea_rva;
     if (!table_rva || !count || count > 64) return out;
-    if (!in_rdata(game, game.base + table_rva, count * sizeof(void *))) return out;
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(game.base + reinterpret_cast<const IMAGE_DOS_HEADER *>(game.base)->e_lfanew);
+    if (uint64_t(table_rva) + count * sizeof(void *) > nt->OptionalHeader.SizeOfImage) return out;
     auto table = reinterpret_cast<const char *const *>(game.base + table_rva);
     for (size_t i = 0; i < count; i++) {
         const char *p = table[i];
         if (!p || !in_rdata(game, reinterpret_cast<const uint8_t *>(p), 12)) return {};
-        if (std::strncmp(p, "/data/font/", 11) != 0) return {};
+        if (std::strncmp(p, "/data/font/", 11) != 0 && std::strncmp(p, "/data/product/font/", 19) != 0) return {};
         std::string rel_utf8(p + 1);
         for (char &c : rel_utf8)
             if (c == '/') c = '\\';
@@ -244,12 +256,19 @@ bool apply(const Module &game) {
 
 void font_prep_early(const std::wstring &dir) { start_prep_early(dir); }
 
+size_t fontprep_discovered(const Module &game, const std::wstring &game_dir) {
+    void **slot = find_iat_slot(game, "GDI32.dll", "AddFontMemResourceEx");
+    root = game_dir;
+    return slot && !root.empty() ? discover_fonts(game, slot).size() : 0;
+}
+
 void fonts_finished() {
     if (!real_add || InterlockedExchange(&done, 1)) return;
     auto left = prep.unclaimed();
     for (void *h : left) RemoveFontMemResourceEx(h);
+    if (!left.empty()) glyph_fonts_changed();
     fb_log(SPICE_SDK_LOG_LEVEL_INFO, "fonts: %ld registered ahead of the game (ready at %.2fs), %ld by the game, %zu unused released", claimed, ready_at.load(std::memory_order_acquire), by_game, left.size());
-    std::thread(remember, prep.calls()).detach();
+    if (!boot_was_incomplete()) std::thread(remember, prep.calls()).detach();
 }
 
 Fix fix_fontprep() { return {"register the game's fonts ahead of time", apply}; }

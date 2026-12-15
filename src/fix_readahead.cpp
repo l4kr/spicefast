@@ -221,7 +221,7 @@ void read_ahead_finished() {
     if (!log) return;
     log->finish();
     auto list = log->entries();
-    if (list.empty()) return;
+    if (list.empty() || boot_was_incomplete()) return;
     std::string text = format_read_ahead(list);
     std::wstring path = list_file(), tmp = path + L".tmp";
     HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);

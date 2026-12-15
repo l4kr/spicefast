@@ -162,7 +162,7 @@ void boot_files_finished() {
     InterlockedExchange(&recording, 0);
     list->finish();
     std::string text = list->text();
-    if (text.empty()) return;
+    if (text.empty() || boot_was_incomplete()) return;
     std::wstring path = list_file(), tmp = path + L".tmp";
     HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
