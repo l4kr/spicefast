@@ -102,10 +102,12 @@ static BOOL WINAPI next_hook(HANDLE h, LPTHREADENTRY32 te) {
 using CreateFileWFn = HANDLE(WINAPI *)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 using CreateFileAFn = HANDLE(WINAPI *)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 using HidStringFn = BOOLEAN(__stdcall *)(HANDLE, PVOID, ULONG);
+using HidIndexedFn = BOOLEAN(__stdcall *)(HANDLE, ULONG, PVOID, ULONG);
 
 static CreateFileWFn create_w_orig;
 static CreateFileAFn create_a_orig;
 static HidStringFn product_orig, maker_orig;
+static HidIndexedFn indexed_orig;
 static std::mutex hid_lock;
 static std::map<HANDLE, std::wstring> hid_paths;
 static std::map<std::wstring, std::wstring> hid_cache;
@@ -203,6 +205,40 @@ static BOOLEAN hid_string(HidStringFn real, const wchar_t *kind, HANDLE h, PVOID
 static BOOLEAN __stdcall product_hook(HANDLE h, PVOID buf, ULONG len) { return hid_string(product_orig, L"product", h, buf, len); }
 static BOOLEAN __stdcall maker_hook(HANDLE h, PVOID buf, ULONG len) { return hid_string(maker_orig, L"maker", h, buf, len); }
 
+static BOOLEAN __stdcall indexed_hook(HANDLE h, ULONG idx, PVOID buf, ULONG len) {
+    std::wstring key;
+    {
+        std::lock_guard<std::mutex> g(hid_lock);
+        auto it = hid_paths.find(h);
+        if (it != hid_paths.end()) {
+            load_hid_cache();
+            key = L"idx" + std::to_wstring(idx) + L" " + it->second;
+            auto c = hid_cache.find(key);
+            if (c != hid_cache.end()) {
+                if (c->second == L"!") return FALSE;
+                std::wstring v = c->second.substr(1);
+                size_t room = len / sizeof(wchar_t);
+                if (buf && room > v.size()) {
+                    std::memcpy(buf, v.c_str(), (v.size() + 1) * sizeof(wchar_t));
+                    return TRUE;
+                }
+            }
+        }
+    }
+    LARGE_INTEGER f, a, b;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&a);
+    BOOLEAN ok = indexed_orig(h, idx, buf, len);
+    QueryPerformanceCounter(&b);
+    double took = double(b.QuadPart - a.QuadPart) / f.QuadPart;
+    if (key.empty() || (!ok && took < 0.2)) return ok;
+    std::wstring value = ok ? L"=" + std::wstring(static_cast<const wchar_t *>(buf), wcsnlen(static_cast<const wchar_t *>(buf), len / sizeof(wchar_t))) : L"!";
+    if (value.find(L'\n') != std::wstring::npos || value.find(L'\t') != std::wstring::npos) return ok;
+    std::lock_guard<std::mutex> g(hid_lock);
+    if (hid_cache.emplace(key, value).second) save_hid_entry(key, value);
+    return ok;
+}
+
 static HMODULE self_module() {
     HMODULE self = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -246,6 +282,7 @@ static void library_loaded(HMODULE m) {
     relay_console();
     install_tsc();
     splash_d3d_arm();
+    if (GetModuleHandleW(L"d3d9.dll")) splash_d3d_warm_driver();
     SetLastError(err);
     game_loaded(m);
 }
@@ -260,6 +297,23 @@ static HMODULE WINAPI loada_hook(LPCSTR name) {
     HMODULE m = loada_orig(name);
     library_loaded(m);
     return m;
+}
+
+static FARPROC WINAPI late_proc_hook(HMODULE m, LPCSTR name) {
+    FARPROC fn = proc_orig(m, name);
+    if (fn && IS_INTRESOURCE(name) == FALSE && m && m == find_game_dll().module &&
+        (std::strcmp(name, "dll_entry_init") == 0 || std::strcmp(name, "dll_entry_main") == 0)) {
+        DWORD err = GetLastError();
+        install();
+        SetLastError(err);
+    }
+    return fn;
+}
+
+void install_late_hook() {
+    Module exe = load_module(nullptr);
+    if (auto gp = find_iat_slot(exe, "KERNEL32.dll", "GetProcAddress"))
+        patch_iat(gp, reinterpret_cast<void *>(late_proc_hook), reinterpret_cast<void **>(&proc_orig));
 }
 
 void install_spice_side() {
@@ -291,10 +345,12 @@ void install_spice_side() {
     auto ca = find_iat_slot(exe, "KERNEL32.dll", "CreateFileA");
     auto hp = find_iat_slot(exe, "HID.DLL", "HidD_GetProductString");
     auto hm = find_iat_slot(exe, "HID.DLL", "HidD_GetManufacturerString");
+    auto hi = find_iat_slot(exe, "HID.DLL", "HidD_GetIndexedString");
     if (cw && ca && hp && hm && patch_iat(cw, reinterpret_cast<void *>(create_w_hook), reinterpret_cast<void **>(&create_w_orig)) &&
         patch_iat(ca, reinterpret_cast<void *>(create_a_hook), reinterpret_cast<void **>(&create_a_orig)) &&
         patch_iat(hp, reinterpret_cast<void *>(product_hook), reinterpret_cast<void **>(&product_orig)) &&
         patch_iat(hm, reinterpret_cast<void *>(maker_hook), reinterpret_cast<void **>(&maker_orig))) {
+        if (hi) patch_iat(hi, reinterpret_cast<void *>(indexed_hook), reinterpret_cast<void **>(&indexed_orig));
         fb_log(SPICE_SDK_LOG_LEVEL_INFO, "input device names come from the last boot instead of asking each device: on");
     }
     auto lw = find_iat_slot(exe, "KERNEL32.dll", "LoadLibraryW");

@@ -26,7 +26,7 @@ BootPlan boot_plan(double screen, double check, double end) {
 
 static void tidy(BootPlan &p) {
     double end = p.at[int(BootStep::end)];
-    if (!(end > 3 && end < 300)) {
+    if (!(end > 0.5 && end < 300)) {
         p = BootPlan();
         return;
     }

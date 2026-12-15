@@ -25,9 +25,11 @@ struct Event {
     int64_t t;
     int slot;
     DWORD tid;
+    std::atomic<bool> ready{false};
 };
 Event *events;
 std::atomic<int> count{0};
+std::atomic<bool> dumped{false};
 int64_t qpc0, freq;
 double up0;
 
@@ -43,7 +45,10 @@ inline void record(int slot) {
     if (i >= kEvents) return;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    events[i] = {now.QuadPart, slot, GetCurrentThreadId()};
+    events[i].t = now.QuadPart;
+    events[i].slot = slot;
+    events[i].tid = GetCurrentThreadId();
+    events[i].ready.store(true, std::memory_order_release);
 }
 
 template <int I>
@@ -64,22 +69,30 @@ std::wstring cache_file(const wchar_t *name) {
     return cache_dir() + name;
 }
 
-DWORD WINAPI dump(void *) {
-    Sleep(25000);
+void write_trace() {
+    if (!events || dumped.exchange(true)) return;
     int n = count.load();
     if (n > kEvents) n = kEvents;
     FILE *f = _wfopen(cache_file(L"trace-out.txt").c_str(), L"w");
-    if (!f) return 0;
+    if (!f) return;
     for (int i = 0; i < n; i++) {
+        if (!events[i].ready.load(std::memory_order_acquire)) continue;
         double t = up0 + double(events[i].t - qpc0) / freq;
         int sl = events[i].slot;
         fprintf(f, "%.4f %lu %s%s\n", t, events[i].tid, names[sl % kSlots].c_str(), sl >= kSlots ? ".end" : "");
     }
     fclose(f);
+}
+
+DWORD WINAPI dump(void *) {
+    Sleep(25000);
+    write_trace();
     return 0;
 }
 
 }
+
+void trace_flush() { write_trace(); }
 
 void trace_install(const Module &game) {
     FILE *f = _wfopen(cache_file(L"trace.txt").c_str(), L"r");

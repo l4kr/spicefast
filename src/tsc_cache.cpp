@@ -3,6 +3,8 @@
 
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
 
 #include "MinHook.h"
@@ -63,10 +65,58 @@ static bool confirms(uint64_t cached, TickFn qpc, TickFn rd, uint64_t freq) {
     return off <= double(cached) * 0.002;
 }
 
+static std::mutex tsc_lock;
 static HANDLE rate_ready;
+static HANDLE confirm_ready;
+static uint64_t confirmed_rate;
+static uint64_t confirmed_freq;
 static uint64_t measured_rate;
 static uint64_t measured_freq;
 static double rate_wait_ms;
+
+static bool paired(uint64_t &tsc, LONGLONG &qpc);
+
+struct ConfirmArgs {
+    uint64_t want;
+    HANDLE ev;
+};
+
+static DWORD WINAPI confirm_cached_rate(void *param) {
+    std::unique_ptr<ConfirmArgs> args(static_cast<ConfirmArgs *>(param));
+    uint64_t want = args->want;
+    HANDLE ev = args->ev;
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    uint64_t freq = uint64_t(f.QuadPart);
+    uint64_t t0 = 0, t1 = 0;
+    LONGLONG q0 = 0, q1 = 0;
+    if (paired(t0, q0)) {
+        Sleep(15);
+        LARGE_INTEGER q;
+        do QueryPerformanceCounter(&q);
+        while (q.QuadPart - q0 < f.QuadPart / 50);
+        if (paired(t1, q1) && q1 > q0 && t1 > t0) {
+            double est = double(t1 - t0) * double(freq) / double(q1 - q0);
+            double off = est > double(want) ? est - double(want) : double(want) - est;
+            if (off <= double(want) * 0.002) {
+                confirmed_rate = want;
+                confirmed_freq = freq;
+            }
+        }
+    }
+    SetEvent(ev);
+    return 0;
+}
+
+static bool early_confirmed(uint64_t cached, uint64_t freq) {
+    HANDLE ev = nullptr;
+    {
+        std::lock_guard<std::mutex> g(tsc_lock);
+        ev = confirm_ready;
+    }
+    if (!ev) return false;
+    return WaitForSingleObject(ev, 100) == WAIT_OBJECT_0 && confirmed_rate == cached && confirmed_freq == freq;
+}
 
 static bool paired(uint64_t &tsc, LONGLONG &qpc) {
     for (int i = 0; i < 100; i++) {
@@ -85,7 +135,8 @@ static bool paired(uint64_t &tsc, LONGLONG &qpc) {
     return false;
 }
 
-static DWORD WINAPI measure_rate(void *) {
+static DWORD WINAPI measure_rate(void *param) {
+    HANDLE ev = static_cast<HANDLE>(param);
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
     measured_freq = uint64_t(f.QuadPart);
@@ -98,38 +149,69 @@ static DWORD WINAPI measure_rate(void *) {
         while (q.QuadPart - q0 < f.QuadPart / 2);
         if (paired(t1, q1) && q1 > q0 && t1 > t0) measured_rate = uint64_t(double(t1 - t0) * double(f.QuadPart) / double(q1 - q0));
     }
-    SetEvent(rate_ready);
+    SetEvent(ev);
     return 0;
 }
 
-void start_tsc_early() {
-    if (rate_ready) return;
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    if (cached_rate(uint64_t(f.QuadPart)) != 0) return;
-    rate_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!rate_ready) return;
-    HANDLE t = CreateThread(nullptr, 0, measure_rate, nullptr, 0, nullptr);
+static HANDLE ensure_rate_worker() {
+    std::lock_guard<std::mutex> g(tsc_lock);
+    if (rate_ready) return rate_ready;
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return nullptr;
+    HANDLE t = CreateThread(nullptr, 0, measure_rate, ev, 0, nullptr);
     if (!t) {
-        CloseHandle(rate_ready);
-        rate_ready = nullptr;
-        return;
+        CloseHandle(ev);
+        return nullptr;
     }
     CloseHandle(t);
+    rate_ready = ev;
+    return ev;
+}
+
+void start_tsc_early() {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    uint64_t cached = cached_rate(uint64_t(f.QuadPart));
+    if (cached != 0) {
+        std::lock_guard<std::mutex> g(tsc_lock);
+        if (rate_ready || confirm_ready) return;
+        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) return;
+        auto *args = new ConfirmArgs{cached, ev};
+        HANDLE t = CreateThread(nullptr, 0, confirm_cached_rate, args, 0, nullptr);
+        if (t) {
+            confirm_ready = ev;
+            CloseHandle(t);
+        } else {
+            delete args;
+            CloseHandle(ev);
+        }
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> g(tsc_lock);
+        if (rate_ready || confirm_ready) return;
+    }
+    ensure_rate_worker();
 }
 
 static uint64_t __fastcall calibrate_hook(TickFn qpc, uint64_t freq) {
     uint64_t cached = cached_rate(freq);
     TickFn rd = *rdtsc_slot;
-    if (cached && rd && confirms(cached, qpc, rd, freq)) {
+    if (cached && rd && (early_confirmed(cached, freq) || confirms(cached, qpc, rd, freq))) {
         fb_log(SPICE_SDK_LOG_LEVEL_INFO, "cpu clock: reused the measured rate %llu, skipped the 0.5 s calibration", cached);
         return cached;
     }
-    if (rate_ready && rd) {
+    HANDLE ev = nullptr;
+    {
+        std::lock_guard<std::mutex> g(tsc_lock);
+        ev = rate_ready;
+    }
+    if (ev && rd) {
         LARGE_INTEGER f, a, b;
         QueryPerformanceFrequency(&f);
         QueryPerformanceCounter(&a);
-        bool ok = WaitForSingleObject(rate_ready, 1500) == WAIT_OBJECT_0 && measured_rate && measured_freq == freq;
+        bool ok = WaitForSingleObject(ev, 1500) == WAIT_OBJECT_0 && measured_rate && measured_freq == freq;
         QueryPerformanceCounter(&b);
         double wait_ms = double(b.QuadPart - a.QuadPart) * 1000.0 / double(f.QuadPart);
         if (ok && confirms(measured_rate, qpc, rd, freq)) {
@@ -167,13 +249,15 @@ static uint64_t tsc_now() { return __rdtsc(); }
 static uint64_t inline_rate() {
     LARGE_INTEGER f, a, b;
     QueryPerformanceFrequency(&f);
-    uint64_t cached = cached_rate(uint64_t(f.QuadPart));
-    if (cached && confirms(cached, qpc_now, tsc_now, uint64_t(f.QuadPart))) {
+    uint64_t freq = uint64_t(f.QuadPart);
+    uint64_t cached = cached_rate(freq);
+    if (cached && (early_confirmed(cached, freq) || confirms(cached, qpc_now, tsc_now, freq))) {
         fb_log(SPICE_SDK_LOG_LEVEL_INFO, "cpu clock: reused the measured rate %llu, skipped the 0.5 s calibration", cached);
         return cached;
     }
+    HANDLE ev = ensure_rate_worker();
     QueryPerformanceCounter(&a);
-    bool ok = WaitForSingleObject(rate_ready, INFINITE) == WAIT_OBJECT_0 && measured_rate;
+    bool ok = ev && WaitForSingleObject(ev, 1500) == WAIT_OBJECT_0 && measured_rate;
     QueryPerformanceCounter(&b);
     rate_wait_ms = double(b.QuadPart - a.QuadPart) * 1000.0 / double(f.QuadPart);
     if (!ok) {
@@ -201,33 +285,35 @@ static bool skip_inline_calibration(const Module &avs) {
     const uint8_t *resume = nullptr;
     auto site = find_inline_calibration(avs, &resume);
     if (!site) return false;
-    auto stub = near_alloc(site, 40);
+    auto stub = near_alloc(site, 80);
     if (!stub) return false;
-    if (!rate_ready) {
-        rate_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!rate_ready) return false;
-        HANDLE t = CreateThread(nullptr, 0, measure_rate, nullptr, 0, nullptr);
-        if (!t) {
-            CloseHandle(rate_ready);
-            rate_ready = nullptr;
-            return false;
-        }
-        CloseHandle(t);
-    }
+    auto fits = [](int64_t d) { return d >= INT32_MIN && d <= INT32_MAX; };
+    int64_t d_back = resume - (stub + 61);
+    int64_t d_again = (site + 10) - (stub + 76);
+    int64_t d_to = stub - (site + 5);
+    if (!fits(d_back) || !fits(d_again) || !fits(d_to)) return false;
+    if (!ensure_rate_worker()) return false;
     auto fn = reinterpret_cast<uint64_t>(&inline_rate);
-    uint8_t code[40] = {0x48, 0xB8};
-    std::memcpy(code + 2, &fn, 8);
-    const uint8_t mid[] = {0xFF, 0xD0, 0x48, 0x85, 0xC0, 0x74, 0x08, 0x48, 0x89, 0xC7, 0xE9};
-    std::memcpy(code + 10, mid, sizeof(mid));
-    auto back = static_cast<int32_t>(resume - (stub + 25));
-    std::memcpy(code + 21, &back, 4);
-    std::memcpy(code + 25, site, 10);
-    code[35] = 0xE9;
-    auto again = static_cast<int32_t>((site + 10) - (stub + 40));
-    std::memcpy(code + 36, &again, 4);
+    uint8_t code[76] = {
+        0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53,
+        0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xE4, 0xF0, 0x48, 0x83, 0xEC, 0x20,
+        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFF, 0xD0,
+        0x48, 0x89, 0xEC, 0x5D,
+        0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59,
+        0x48, 0x85, 0xC0, 0x74, 0x08, 0x48, 0x89, 0xC7, 0xE9, 0, 0, 0, 0,
+    };
+    std::memcpy(code + 24, &fn, 8);
+    auto back = static_cast<int32_t>(d_back);
+    std::memcpy(code + 57, &back, 4);
+    std::memcpy(code + 61, site, 10);
+    code[71] = 0xE9;
+    auto again = static_cast<int32_t>(d_again);
+    std::memcpy(code + 72, &again, 4);
     std::memcpy(stub, code, sizeof(code));
+    FlushInstructionCache(GetCurrentProcess(), stub, sizeof(code));
     uint8_t jump[10] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90};
-    auto to = static_cast<int32_t>(stub - (site + 5));
+    auto to = static_cast<int32_t>(d_to);
     std::memcpy(jump + 1, &to, 4);
     return patch_bytes("cpu clock calibration", site, jump, sizeof(jump));
 }

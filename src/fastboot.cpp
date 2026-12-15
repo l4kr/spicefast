@@ -220,9 +220,15 @@ bool hook(const char *what, const void *target, void *detour, void **original) {
 }
 
 void install() {
-    static bool done = false;
-    if (done && !g_dry_run) return;
-    done = true;
+    enum class InstallState { Idle, Active, Failed };
+    static std::mutex install_lock;
+    static std::atomic<InstallState> state{InstallState::Idle};
+    std::unique_lock<std::mutex> guard(install_lock, std::defer_lock);
+    if (!g_dry_run) {
+        if (state.load(std::memory_order_acquire) != InstallState::Idle) return;
+        guard.lock();
+        if (state.load(std::memory_order_relaxed) != InstallState::Idle) return;
+    }
     if (!g_dry_run) relay_console();
     MH_STATUS mh = g_dry_run ? MH_OK : MH_Initialize();
     if (mh != MH_OK && mh != MH_ERROR_ALREADY_INITIALIZED) {
@@ -246,10 +252,18 @@ void install() {
         }
     }
     if (!g_dry_run) trace_install(game);
+    bool enabled = true;
     if (!g_dry_run && MH_ApplyQueued() != MH_OK) {
+        enabled = false;
         fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "hooks could not be enabled");
+        sdvx_loader_boot_abort();
+        sdvx_pace_stop();
+        iidx_pace_stop();
+        splash_d3d_throttle_present(false);
+        splash_abort();
     }
-    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "%d of %d boot fixes active", applied, total);
+    if (!g_dry_run) state.store(enabled ? InstallState::Active : InstallState::Failed, std::memory_order_release);
+    fb_log(SPICE_SDK_LOG_LEVEL_INFO, enabled ? "%d of %d boot fixes active" : "%d of %d boot fixes prepared, but hook activation failed", applied, total);
 }
 
 static std::atomic<const char *> stall_reason{nullptr};
@@ -271,24 +285,54 @@ static void __cdecl on_destroy() {
     sdk_ready = false;
 }
 
+static std::atomic<bool> late_loaded{false};
+
 SPICE_SDK_ENTRY_POINT spice_sdk_entry_point(spice_sdk_init_func *init) {
     sdk.size = sizeof(sdk);
     if (init(0, on_destroy, &sdk) != SPICE_SDK_STATUS_SUCCESS) return 0;
-    std::lock_guard<std::mutex> lock(log_mutex);
-    sdk_ready = sdk.log != nullptr;
-    if (sdk.log) for (auto &l : pending_logs) sdk.log(static_cast<SPICE_SDK_LOG_LEVEL>(l.first), "spicefast", l.second.c_str());
-    pending_logs.clear();
-    SPICE_SDK_AVS_INFO avs{};
-    if (sdk.log && sdk.get_avs_info && sdk.get_avs_info(&avs) == SPICE_SDK_STATUS_SUCCESS) {
-        wchar_t model[8]{};
-        MultiByteToWideChar(CP_ACP, 0, avs.model, -1, model, 8);
-        const wchar_t *expected = game_model(current_game());
-        char line[160];
-        snprintf(line, sizeof(line), "[%.3fs] spice reports %s:%c:%c:%c:%s%s", fb_uptime(), avs.model, avs.dest, avs.spec, avs.rev, avs.ext,
-                 *expected && _wcsicmp(model, expected) != 0 ? ", which is not the game spicefast detected" : "");
-        sdk.log(SPICE_SDK_LOG_LEVEL_INFO, "spicefast", line);
+    {
+        std::lock_guard<std::mutex> lock(log_mutex);
+        sdk_ready = sdk.log != nullptr;
+        if (sdk.log) for (auto &l : pending_logs) sdk.log(static_cast<SPICE_SDK_LOG_LEVEL>(l.first), "spicefast", l.second.c_str());
+        pending_logs.clear();
+        SPICE_SDK_AVS_INFO avs{};
+        if (sdk.log && sdk.get_avs_info && sdk.get_avs_info(&avs) == SPICE_SDK_STATUS_SUCCESS) {
+            wchar_t model[8]{};
+            MultiByteToWideChar(CP_ACP, 0, avs.model, -1, model, 8);
+            const wchar_t *expected = game_model(current_game());
+            char line[160];
+            snprintf(line, sizeof(line), "[%.3fs] spice reports %s:%c:%c:%c:%s%s", fb_uptime(), avs.model, avs.dest, avs.spec, avs.rev, avs.ext,
+                     *expected && _wcsicmp(model, expected) != 0 ? ", which is not the game spicefast detected" : "");
+            sdk.log(SPICE_SDK_LOG_LEVEL_INFO, "spicefast", line);
+        }
     }
+    if (late_loaded.load(std::memory_order_acquire)) install();
     return 1;
+}
+
+struct EarlyBootstrapArgs {
+    GameKind kind;
+    std::wstring folder;
+};
+
+static DWORD WINAPI early_bootstrap(void *param) {
+    std::unique_ptr<EarlyBootstrapArgs> args(static_cast<EarlyBootstrapArgs *>(param));
+    if (!args || args->kind == GameKind::Unknown) return 0;
+    start_tsc_early();
+    splash_d3d_warm_driver();
+    glyph_preload_start();
+    if (args->kind == GameKind::Vortex) outline_preload_start();
+    if (args->kind == GameKind::Iidx) {
+        monitor_vblanks_early();
+        charts_preload_start();
+    }
+    if (!args->folder.empty()) {
+        boot_files_early(args->folder);
+        read_ahead_early(args->folder);
+        font_prep_early(args->folder);
+        lz_prefetch_early(args->folder, args->kind);
+    }
+    return 0;
 }
 
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
@@ -315,14 +359,19 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
         GameDll loaded = find_game_dll();
         set_current_game(loaded.module ? loaded.kind : game_in_folder(folder));
         if (current_game() != GameKind::Unknown) {
-            start_tsc_early();
-            splash_set_theme(current_game() == GameKind::Iidx ? iidx_theme() : vortex_theme());
+            GameKind kind = current_game();
+            splash_set_theme(kind == GameKind::Iidx ? iidx_theme() : vortex_theme());
             splash_start();
-            splash_d3d_arm();
+            auto *args = new EarlyBootstrapArgs{kind, folder};
+            if (HANDLE t = CreateThread(nullptr, 0, early_bootstrap, args, 0, nullptr))
+                CloseHandle(t);
+            else
+                delete args;
         }
         if (loaded.module) {
+            late_loaded.store(true, std::memory_order_release);
             fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "loaded after the game; put spicefast.dll under Inject Early DLL Hooks (-z) for the full speedup");
-            install();
+            install_late_hook();
         } else {
             install_spice_side();
         }
@@ -359,7 +408,7 @@ uint8_t *near_alloc(const void *target, size_t size) {
     static const size_t block_size = 0x1000;
     size = (size + 15) & ~size_t(15);
     auto t = reinterpret_cast<uintptr_t>(target);
-    auto reachable = [&](uintptr_t p) { return p + block_size - t < 0x7FF00000 || t - p < 0x7FF00000; };
+    auto reachable = [&](uintptr_t p) { return p + block_size - t < 0x70000000 || t - p < 0x70000000; };
     if (!block || used + size > block_size || !reachable(reinterpret_cast<uintptr_t>(block))) {
         SYSTEM_INFO si;
         GetSystemInfo(&si);
@@ -411,7 +460,9 @@ bool redirect_call(const char *what, const uint8_t *call, const void *to) {
     if (g_dry_run) return patch_bytes(what, call, nullptr, 0);
     auto thunk = near_jump(call, to);
     if (!thunk) return patch_bytes(what, nullptr, nullptr, 0);
-    auto disp = static_cast<int32_t>(thunk - (call + 5));
+    int64_t delta = thunk - (call + 5);
+    if (delta < INT32_MIN || delta > INT32_MAX) return patch_bytes(what, nullptr, nullptr, 0);
+    auto disp = static_cast<int32_t>(delta);
     return patch_bytes(what, call + 1, &disp, sizeof(disp));
 }
 

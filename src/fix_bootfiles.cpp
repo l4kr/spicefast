@@ -1,6 +1,8 @@
 #include <windows.h>
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -20,6 +22,9 @@ CreateAFn create_a[2];
 std::unique_ptr<BootFiles> boot;
 volatile LONG warm_busy = 0;
 volatile LONG recording = 0;
+std::mutex warm_lock;
+bool warm_started = false;
+bool warm_has_paths = false;
 std::vector<std::wstring> queued;
 
 std::wstring game_root() {
@@ -99,13 +104,29 @@ std::string read_all(const std::wstring &path) {
 }
 
 DWORD WINAPI warm_thread(void *) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     auto &paths = queued;
     double t0 = fb_uptime();
-    size_t warmed = warm_files(paths, 8, open_once);
+    size_t warmed = warm_files(paths, 4, open_once);
     fb_log(SPICE_SDK_LOG_LEVEL_INFO, "boot files: opened %zu of %zu ahead of the game, %.2fs to %.2fs", warmed, paths.size(), t0, fb_uptime());
     Sleep(1000);
     InterlockedExchange(&warm_busy, 0);
     return 0;
+}
+
+bool start_warming(const std::wstring &root) {
+    std::lock_guard<std::mutex> g(warm_lock);
+    if (warm_started) return warm_has_paths;
+    auto paths = parse_boot_files(read_all(list_file()), root);
+    warm_started = true;
+    warm_has_paths = !paths.empty();
+    if (!warm_has_paths) return false;
+    InterlockedExchange(&warm_busy, 1);
+    queued = std::move(paths);
+    HANDLE t = CreateThread(nullptr, 0, warm_thread, nullptr, 0, nullptr);
+    if (t) CloseHandle(t);
+    else InterlockedExchange(&warm_busy, 0);
+    return true;
 }
 
 bool apply(const Module &game) {
@@ -114,31 +135,25 @@ bool apply(const Module &game) {
     Module avs = load_module(L"avs2-core.dll");
     void **w[2] = {find_iat_slot(game, "KERNEL32.dll", "CreateFileW"), avs.base ? find_iat_slot(avs, "KERNEL32.dll", "CreateFileW") : nullptr};
     void **a[2] = {find_iat_slot(game, "KERNEL32.dll", "CreateFileA"), avs.base ? find_iat_slot(avs, "KERNEL32.dll", "CreateFileA") : nullptr};
-    if (!w[0] || !w[1] || !a[0] || !a[1]) return hook("boot files", nullptr, nullptr, nullptr);
-    auto paths = g_dry_run ? std::vector<std::wstring>() : parse_boot_files(read_all(list_file()), root);
+    if ((!w[0] && !a[0]) || (!w[1] && !a[1])) return hook("boot files", nullptr, nullptr, nullptr);
     if (!g_dry_run) boot = std::make_unique<BootFiles>(root);
-    if (!paths.empty()) InterlockedExchange(&warm_busy, 1);
-    bool ok = patch_iat(w[0], reinterpret_cast<void *>(&open_w<0>), reinterpret_cast<void **>(&create_w[0])) &&
-              patch_iat(a[0], reinterpret_cast<void *>(&open_a<0>), reinterpret_cast<void **>(&create_a[0])) &&
-              patch_iat(w[1], reinterpret_cast<void *>(&open_w<1>), reinterpret_cast<void **>(&create_w[1])) &&
-              patch_iat(a[1], reinterpret_cast<void *>(&open_a<1>), reinterpret_cast<void **>(&create_a[1]));
+    bool ok = (!w[0] || patch_iat(w[0], reinterpret_cast<void *>(&open_w<0>), reinterpret_cast<void **>(&create_w[0]))) &&
+              (!a[0] || patch_iat(a[0], reinterpret_cast<void *>(&open_a<0>), reinterpret_cast<void **>(&create_a[0]))) &&
+              (!w[1] || patch_iat(w[1], reinterpret_cast<void *>(&open_w<1>), reinterpret_cast<void **>(&create_w[1]))) &&
+              (!a[1] || patch_iat(a[1], reinterpret_cast<void *>(&open_a<1>), reinterpret_cast<void **>(&create_a[1])));
     if (!ok) {
-        InterlockedExchange(&warm_busy, 0);
         return hook("boot files", nullptr, nullptr, nullptr);
     }
     if (g_dry_run) return true;
     InterlockedExchange(&recording, 1);
-    if (paths.empty()) {
-        splash_caching("the list of boot files");
-        return true;
-    }
-    queued = std::move(paths);
-    HANDLE t = CreateThread(nullptr, 0, warm_thread, nullptr, 0, nullptr);
-    if (t) CloseHandle(t);
-    else InterlockedExchange(&warm_busy, 0);
+    if (!start_warming(root)) splash_caching("the list of boot files");
     return true;
 }
 
+}
+
+void boot_files_early(const std::wstring &root) {
+    if (!root.empty()) start_warming(root);
 }
 
 void boot_files_finished() {

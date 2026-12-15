@@ -2,8 +2,10 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <set>
@@ -29,6 +31,7 @@ using ReadFn = size_t(__cdecl *)(int file, uint8_t *data, uint32_t size);
 using CloseFn = void(__cdecl *)(int file);
 using MemsizeLongFn = int(__cdecl *)(void *reader, int file, DWORD *a, DWORD *b, DWORD *c);
 using PropReaderFn = int(__cdecl *)(int file, void *dst, size_t count);
+using ThreadCreateFn = int(__cdecl *)(int(__cdecl *)(void *), void *, int stack, int priority);
 
 struct AvsStat {
     uint64_t atime, mtime, ctime;
@@ -48,13 +51,33 @@ static OpenFn fs_open, open_orig;
 static ReadFn fs_read;
 static CloseFn fs_close, close_orig;
 static MemsizeLongFn memsize_orig;
+static ThreadCreateFn avs_thread_create;
+struct ContentKey {
+    uint64_t hash = 0;
+    uint32_t size = 0;
+    uint64_t stat_mtime = 0;
+    uint32_t stat_size = 0;
+};
+
 static std::map<int, std::string> handle_paths;
-static std::map<std::string, std::pair<uint64_t, uint32_t>> content_keys;
+static std::map<std::string, ContentKey> content_keys;
+static std::set<std::string> seen_others;
+static std::atomic<bool> prefetch_started{false};
+static std::atomic<bool> boot_done{false};
 static bool verify_all = false;
 static DWORD tls = TLS_OUT_OF_INDEXES;
 static std::wstring dir;
 static std::mutex lock;
 static std::set<std::string> converting;
+
+static bool is_others_path(const char *path) {
+    return path && (std::strncmp(path, "/data/others/", 13) == 0 || std::strncmp(path, "data/others/", 12) == 0);
+}
+
+static std::string normalize_others(const char *path) {
+    if (path[0] == '/') return std::string(path);
+    return std::string("/") + path;
+}
 
 struct Reader {
     const uint8_t *data;
@@ -156,13 +179,13 @@ static void hash_fd(int file, uint64_t &hash, uint32_t &size) {
     size = sh.size;
 }
 
-static bool content_key(const std::string &path, uint64_t &hash, uint32_t &size) {
+static bool content_key(const std::string &path, const AvsStat &st, uint64_t &hash, uint32_t &size) {
     {
         std::lock_guard<std::mutex> g(lock);
         auto it = content_keys.find(path);
-        if (it != content_keys.end()) {
-            hash = it->second.first;
-            size = it->second.second;
+        if (it != content_keys.end() && it->second.stat_size == st.filesize && it->second.stat_mtime == st.mtime) {
+            hash = it->second.hash;
+            size = it->second.size;
             return size != 0;
         }
     }
@@ -173,30 +196,29 @@ static bool content_key(const std::string &path, uint64_t &hash, uint32_t &size)
         hash_fd(file, hash, size);
         fs_close(file);
     }
+    if (size == 0) return false;
     std::lock_guard<std::mutex> g(lock);
-    content_keys[path] = {hash, size};
-    return size != 0;
+    content_keys[path] = {hash, size, st.mtime, st.filesize};
+    return true;
 }
 
-static bool cacheable(const char *path, AvsStat &st) {
+static bool cacheable(const char *path, AvsStat &st, std::string &key_path) {
     if (!path) return false;
     std::memset(&st, 0, sizeof(st));
-    if (std::strncmp(path, "/data/sound/automa/", 19) == 0) return lstat(path, &st) >= 0 && st.filesize >= 64 * 1024;
-    if (std::strncmp(path, "/data/others/", 13) != 0 || !fs_open) return false;
+    if (std::strncmp(path, "/data/sound/automa/", 19) == 0) {
+        key_path = path;
+        return lstat(path, &st) > 0 && st.filesize >= 64 * 1024;
+    }
+    if (!is_others_path(path) || !fs_open) return false;
+    key_path = normalize_others(path);
+    if (lstat(key_path.c_str(), &st) <= 0 || st.filesize < (64u << 10)) return false;
+    uint64_t hash = 0;
+    uint32_t size = 0;
+    if (!content_key(key_path, st, hash, size) || size < (64u << 10)) return false;
     {
         std::lock_guard<std::mutex> g(lock);
-        auto it = content_keys.find(path);
-        if (it != content_keys.end()) {
-            if (it->second.second < (1u << 20)) return false;
-            st.filesize = it->second.second;
-            st.mtime = it->second.first;
-            return true;
-        }
+        seen_others.insert(key_path);
     }
-    if (lstat(path, &st) < 0 || st.filesize < (1u << 20)) return false;
-    uint64_t hash;
-    uint32_t size;
-    if (!content_key(path, hash, size)) return false;
     st.filesize = size;
     st.mtime = hash;
     return true;
@@ -215,11 +237,25 @@ static std::wstring size_file(const std::string &path) {
     return f.substr(0, f.size() - 5) + L".size";
 }
 
+static void write_size_record(const std::string &path, const SizeRecord &now) {
+    std::wstring target = size_file(path);
+    std::wstring tmp = target + L".tmp";
+    HANDLE w = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (w == INVALID_HANDLE_VALUE) return;
+    DWORD put = 0;
+    bool ok = WriteFile(w, &now, sizeof(now), &put, nullptr) && put == sizeof(now);
+    CloseHandle(w);
+    if (!ok || !MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(tmp.c_str());
+}
+
 static int __cdecl open_hook(const char *path, uint16_t mode, int flags) {
     int r = open_orig(path, mode, flags);
-    if (r > 0 && path && std::strncmp(path, "/data/others/", 13) == 0) {
+    if (r > 0) {
         std::lock_guard<std::mutex> g(lock);
-        handle_paths[r] = path;
+        if (is_others_path(path))
+            handle_paths[r] = normalize_others(path);
+        else
+            handle_paths.erase(r);
     }
     return r;
 }
@@ -234,23 +270,26 @@ static void __cdecl close_hook(int file) {
 
 static int __cdecl memsize_hook(void *reader, int file, DWORD *a, DWORD *b, DWORD *c) {
     std::string path;
-    bool have_key = false;
-    uint64_t hash = 0;
-    uint32_t size = 0;
     {
         std::lock_guard<std::mutex> g(lock);
         auto it = handle_paths.find(file);
-        if (it != handle_paths.end()) {
-            path = it->second;
-            auto kit = content_keys.find(path);
-            if (kit != content_keys.end()) {
-                have_key = true;
-                hash = kit->second.first;
-                size = kit->second.second;
-            }
-        }
+        if (it != handle_paths.end()) path = it->second;
     }
     if (path.empty()) return memsize_orig(reader, file, a, b, c);
+    AvsStat cur_st{};
+    bool have_st = lstat(path.c_str(), &cur_st) > 0 && cur_st.filesize > 0;
+    bool have_key = false;
+    uint64_t hash = 0;
+    uint32_t size = 0;
+    if (have_st) {
+        std::lock_guard<std::mutex> g(lock);
+        auto kit = content_keys.find(path);
+        if (kit != content_keys.end() && kit->second.stat_size == cur_st.filesize && kit->second.stat_mtime == cur_st.mtime) {
+            have_key = true;
+            hash = kit->second.hash;
+            size = kit->second.size;
+        }
+    }
     uint32_t present = (a ? 1 : 0) | (b ? 2 : 0) | (c ? 4 : 0);
     SizeRecord rec{};
     bool have_rec = false;
@@ -260,40 +299,11 @@ static int __cdecl memsize_hook(void *reader, int file, DWORD *a, DWORD *b, DWOR
         have_rec = ReadFile(f, &rec, sizeof(rec), &got, nullptr) && got == sizeof(rec) && rec.magic == magic && rec.present == present;
         CloseHandle(f);
     }
-    if (!verify_all && have_rec) {
-        bool consumed = false;
-        if (!have_key && fs_read) {
-            hash_fd(file, hash, size);
-            consumed = true;
-            have_key = true;
-            std::lock_guard<std::mutex> g(lock);
-            content_keys[path] = {hash, size};
-        }
-        if (have_key && size >= (1u << 20) && rec.filesize == size && rec.mtime == hash) {
-            if (a) *a = rec.a;
-            if (b) *b = rec.b;
-            if (c) *c = rec.c;
-            return rec.result;
-        }
-        if (consumed) {
-            int f2 = fs_open ? fs_open(path.c_str(), 1, 0x1A4) : -1;
-            if (f2 > 0) {
-                if (size >= (1u << 20)) splash_caching("game data");
-                int r = memsize_orig(reader, f2, a, b, c);
-                fs_close(f2);
-                if (size >= (1u << 20)) {
-                    SizeRecord now{magic, size, hash, r, present, a ? *a : 0, b ? *b : 0, c ? *c : 0};
-                    HANDLE w = CreateFileW(size_file(path).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-                    if (w != INVALID_HANDLE_VALUE) {
-                        DWORD put = 0;
-                        WriteFile(w, &now, sizeof(now), &put, nullptr);
-                        CloseHandle(w);
-                    }
-                }
-                return r;
-            }
-        }
-        return memsize_orig(reader, file, a, b, c);
+    if (!verify_all && have_rec && have_key && size >= (64u << 10) && rec.filesize == size && rec.mtime == hash) {
+        if (a) *a = rec.a;
+        if (b) *b = rec.b;
+        if (c) *c = rec.c;
+        return rec.result;
     }
     if (!have_rec) splash_caching("game data");
     hash_state.real = reinterpret_cast<PropReaderFn>(reader);
@@ -303,10 +313,12 @@ static int __cdecl memsize_hook(void *reader, int file, DWORD *a, DWORD *b, DWOR
         hash = hash_state.sh.finish();
         size = hash_state.sh.size;
         have_key = true;
-        std::lock_guard<std::mutex> g(lock);
-        content_keys[path] = {hash, size};
+        if (have_st) {
+            std::lock_guard<std::mutex> g(lock);
+            content_keys[path] = {hash, size, cur_st.mtime, cur_st.filesize};
+        }
     }
-    if (!have_key || size < (1u << 20)) return r;
+    if (!have_key || size < (64u << 10)) return r;
     SizeRecord now{};
     now.magic = magic;
     now.filesize = size;
@@ -323,21 +335,38 @@ static int __cdecl memsize_hook(void *reader, int file, DWORD *a, DWORD *b, DWOR
                now.filesize, rec.filesize, now.result, rec.result);
         return r;
     }
-    HANDLE w = CreateFileW(size_file(path).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    if (w != INVALID_HANDLE_VALUE) {
-        DWORD put = 0;
-        WriteFile(w, &now, sizeof(now), &put, nullptr);
-        CloseHandle(w);
-    }
+    write_size_record(path, now);
     return r;
 }
 
+struct PrefetchedKbin {
+    Header h;
+    std::vector<uint8_t> data;
+};
+
+static std::map<std::string, PrefetchedKbin> prefetched_kbin;
+
 static bool read_cache(const std::string &path, const AvsStat &st, Header &h, std::vector<uint8_t> &out) {
+    {
+        std::lock_guard<std::mutex> g(lock);
+        auto it = prefetched_kbin.find(path);
+        if (it != prefetched_kbin.end()) {
+            const Header &ph = it->second.h;
+            if (ph.magic == magic && ph.filesize == st.filesize && ph.mtime == st.mtime && ph.length > 0 &&
+                it->second.data.size() == ph.length) {
+                h = ph;
+                out = std::move(it->second.data);
+                prefetched_kbin.erase(it);
+                return true;
+            }
+            prefetched_kbin.erase(it);
+        }
+    }
     HANDLE f = CreateFileW(cache_file(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
     DWORD got = 0;
     bool ok = ReadFile(f, &h, sizeof(h), &got, nullptr) && got == sizeof(h) && h.magic == magic &&
-              h.filesize == st.filesize && h.mtime == st.mtime && h.length > 0;
+              h.filesize == st.filesize && h.mtime == st.mtime && h.length > 0 && h.length < (64u << 20);
     if (ok) {
         out.resize(h.length);
         ok = ReadFile(f, out.data(), h.length, &got, nullptr) && got == h.length;
@@ -410,10 +439,11 @@ static void verify(const char *path, uint32_t flags, uint32_t size, void *cached
 
 static void *__cdecl load_hook(const char *path, uint32_t flags, void *buf, uint32_t size) {
     AvsStat st;
-    if (!cacheable(path, st)) return load_orig(path, flags, buf, size);
+    std::string key_path;
+    if (!cacheable(path, st, key_path)) return load_orig(path, flags, buf, size);
     Header h{};
     std::vector<uint8_t> kbin;
-    if (read_cache(path, st, h, kbin)) {
+    if (read_cache(key_path, st, h, kbin)) {
         if (h.fails && size <= h.fails) return nullptr;
         if (size >= h.fits) {
             Reader r{kbin.data(), 0, kbin.size()};
@@ -421,6 +451,7 @@ static void *__cdecl load_hook(const char *path, uint32_t flags, void *buf, uint
             void *prop = create(static_cast<int>(flags), buf, size);
             if (prop && insert(prop, nullptr, read_mem, tls) > 0) {
                 if (verify_all) verify(path, flags, size, prop);
+                sdvx_pump_main();
                 return prop;
             }
             if (prop) destroy(prop);
@@ -430,13 +461,85 @@ static void *__cdecl load_hook(const char *path, uint32_t flags, void *buf, uint
     splash_caching("game data");
     void *prop = load_orig(path, flags, buf, size);
     if (prop) {
-        remember(path, st, prop, size);
+        remember(key_path.c_str(), st, prop, size);
     } else {
         std::lock_guard<std::mutex> g(lock);
-        auto &f = failed_at[path];
+        auto &f = failed_at[key_path];
         f = std::max(f, size);
     }
+    sdvx_pump_main();
     return prop;
+}
+
+static int __cdecl propcache_prefetch_entry(void *) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    std::vector<std::string> paths;
+    std::ifstream in(dir + L"propcache.txt");
+    for (std::string line; std::getline(in, line);) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (is_others_path(line.c_str())) paths.push_back(normalize_others(line.c_str()));
+    }
+    if (paths.empty()) {
+        paths = {
+            "/data/others/music_db.xml",
+            "/data/others/appeal_card.xml",
+            "/data/others/genesis_card.xml",
+            "/data/others/chat_stamp.xml",
+            "/data/others/akaname_parts.xml",
+            "/data/others/character_param.xml",
+        };
+    }
+    LARGE_INTEGER f, t0, t1;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+    size_t done_count = 0;
+    for (const auto &p : paths) {
+        if (boot_done.load(std::memory_order_acquire)) break;
+        AvsStat st{};
+        if (lstat(p.c_str(), &st) <= 0 || st.filesize < (64u << 10)) continue;
+        uint64_t hash = 0;
+        uint32_t sz = 0;
+        if (!content_key(p, st, hash, sz) || sz < (64u << 10)) continue;
+        HANDLE hf = CreateFileW(cache_file(p).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            Header h{};
+            DWORD got = 0;
+            if (ReadFile(hf, &h, sizeof(h), &got, nullptr) && got == sizeof(h) && h.magic == magic &&
+                h.filesize == sz && h.mtime == hash && h.length > 0 && h.length < (64u << 20)) {
+                std::vector<uint8_t> data(h.length);
+                if (ReadFile(hf, data.data(), h.length, &got, nullptr) && got == h.length) {
+                    std::lock_guard<std::mutex> g(lock);
+                    if (!boot_done.load(std::memory_order_relaxed)) prefetched_kbin[p] = {h, std::move(data)};
+                }
+            }
+            CloseHandle(hf);
+        }
+        done_count++;
+    }
+    QueryPerformanceCounter(&t1);
+    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "propcache prefetch: %zu XML files hashed & loaded ahead in %.3fs", done_count,
+           double(t1.QuadPart - t0.QuadPart) / f.QuadPart);
+    return 0;
+}
+
+void propcache_prefetch_start() {
+    if (verify_all || !fs_open || !fs_read || !fs_close || !avs_thread_create || dir.empty()) return;
+    if (prefetch_started.exchange(true)) return;
+    avs_thread_create(propcache_prefetch_entry, nullptr, 0x100000, 1);
+}
+
+void propcache_boot_finished() {
+    boot_done.store(true, std::memory_order_release);
+    std::set<std::string> to_save;
+    {
+        std::lock_guard<std::mutex> g(lock);
+        prefetched_kbin.clear();
+        to_save = seen_others;
+    }
+    if (!to_save.empty() && !dir.empty()) {
+        std::ofstream out(dir + L"propcache.txt", std::ios::trunc);
+        for (const auto &p : to_save) out << p << "\n";
+    }
 }
 
 static FARPROC avs_export(HMODULE avs, const char *name) { return avs ? GetProcAddress(avs, name) : nullptr; }
@@ -459,6 +562,7 @@ static bool apply(const Module &game) {
     fs_open = reinterpret_cast<OpenFn>(open_fn);
     fs_read = reinterpret_cast<ReadFn>(avs_export(avs, "XCgsqzn0000051"));
     fs_close = reinterpret_cast<CloseFn>(close_fn);
+    avs_thread_create = reinterpret_cast<ThreadCreateFn>(avs_export(avs, "XCgsqzn0000004"));
     void **slot = nullptr, **memsize_slot = nullptr, **open_slot = nullptr, **close_slot = nullptr;
     auto base = game.base;
     auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + reinterpret_cast<const IMAGE_DOS_HEADER *>(base)->e_lfanew);

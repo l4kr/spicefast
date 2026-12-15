@@ -209,6 +209,29 @@ int main() {
         auto r = afp_load(s, blobs[1].comp, 65272);
         check(r.ended && r.out == blobs[1].raw && grouped.stats().replayed == 1, "current archive replays after a missing earlier archive");
         grouped.stop();
+        check(grouped.bind(blobs[2].comp.data(), uint32_t(blobs[2].comp.size()), uint32_t(blobs[2].raw.size())) == nullptr, "bind returns null after stop");
+    }
+
+    {
+        LzPrefetch live(2, 64ull << 20);
+        live.add(blobs[3].comp.data(), uint32_t(blobs[3].comp.size()), uint32_t(blobs[3].raw.size()), 0);
+        live.add(blobs[4].comp.data(), uint32_t(blobs[4].comp.size()), uint32_t(blobs[4].raw.size()), 0);
+        live.start();
+        for (int i = 0; i < 20000 && live.stats().decoded < 2; i++) Sleep(1);
+        auto *e = live.bind(blobs[3].comp.data(), uint32_t(blobs[3].comp.size()), uint32_t(blobs[3].raw.size()));
+        check(e != nullptr, "entry binds before stop");
+        live.stop();
+        check(live.bind(blobs[4].comp.data(), uint32_t(blobs[4].comp.size()), uint32_t(blobs[4].raw.size())) == nullptr, "remaining entries cannot bind after stop");
+        std::atomic<bool> drained{false};
+        std::thread waiter([&] {
+            live.wait_drained();
+            drained.store(true, std::memory_order_release);
+        });
+        Sleep(20);
+        check(!drained.load(std::memory_order_acquire), "wait_drained blocks while a bound entry is still active");
+        live.release(e, true);
+        waiter.join();
+        check(drained.load(std::memory_order_acquire), "wait_drained unblocks once active entries are released");
     }
 
     if (failures == 0) std::printf("lzprefetch: all tests passed (replayed %llu, fallbacks %llu)\n", (unsigned long long)st.replayed,

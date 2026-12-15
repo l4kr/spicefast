@@ -1,6 +1,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <mutex>
 #include <vector>
 
 #include "fixes.h"
@@ -18,43 +19,74 @@ static volatile long *guard = nullptr;
 static const void *dtor = nullptr;
 static std::atomic<int> state{0};
 static std::atomic<bool> dtor_registered{false};
+static std::mutex async_lock;
 static HANDLE done = nullptr;
 static thread_local bool in_worker = false;
 
 static HANDLE online_done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+static HANDLE boot_done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
 void online_update_finished() { SetEvent(online_done); }
+
+void waveasync_boot_finished() { SetEvent(boot_done); }
 
 bool wait_online_update(unsigned ms) { return WaitForSingleObject(online_done, ms) == WAIT_OBJECT_0; }
 
 static int __cdecl worker(void *) {
     in_worker = true;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     wait_online_update(3000);
+    WaitForSingleObject(boot_done, 2000);
     LARGE_INTEGER f, a, b;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&a);
     ctor_orig();
     QueryPerformanceCounter(&b);
-    _InterlockedOr(guard, 1);
-    state = 2;
-    SetEvent(done);
+    {
+        std::lock_guard<std::mutex> g(async_lock);
+        _InterlockedOr(guard, 1);
+        state.store(2, std::memory_order_release);
+        SetEvent(done);
+    }
     fb_log(SPICE_SDK_LOG_LEVEL_INFO, "mode data built in the background in %.3fs", double(b.QuadPart - a.QuadPart) / f.QuadPart);
     return 0;
 }
 
 static void __fastcall ctor_hook() {
     if (in_worker) return ctor_orig();
-    int expected = 0;
-    if (state.compare_exchange_strong(expected, 1)) {
-        _InterlockedAnd(guard, ~1L);
-        if (thread_create(worker, nullptr, 0x10000, 1) > 0) return;
-        _InterlockedOr(guard, 1);
-        state = 2;
-        SetEvent(done);
-        return ctor_orig();
+    bool run_sync = false;
+    {
+        std::lock_guard<std::mutex> g(async_lock);
+        int s = state.load(std::memory_order_acquire);
+        if (s == 2) {
+            _InterlockedOr(guard, 1);
+            return;
+        }
+        if (s == 0) {
+            state.store(1, std::memory_order_release);
+            _InterlockedAnd(guard, ~1L);
+            if (thread_create(worker, nullptr, 0x10000, 1) > 0) return;
+            run_sync = true;
+        } else {
+            _InterlockedAnd(guard, ~1L);
+            SetEvent(online_done);
+            SetEvent(boot_done);
+        }
     }
-    if (state == 1) WaitForSingleObject(done, INFINITE);
-    if (state == 2) return;
+    if (run_sync) {
+        ctor_orig();
+        std::lock_guard<std::mutex> g(async_lock);
+        _InterlockedOr(guard, 1);
+        state.store(2, std::memory_order_release);
+        SetEvent(done);
+        return;
+    }
+    WaitForSingleObject(done, INFINITE);
+    std::lock_guard<std::mutex> g(async_lock);
+    if (state.load(std::memory_order_acquire) == 2) {
+        _InterlockedOr(guard, 1);
+        return;
+    }
     ctor_orig();
 }
 
@@ -102,6 +134,7 @@ static bool apply(const Module &game) {
     guard = reinterpret_cast<volatile long *>(const_cast<uint8_t *>(g));
     dtor = d;
     done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!done) return hook("background wave data", nullptr, nullptr, nullptr);
     return hook("wave atexit", reg, reinterpret_cast<void *>(atexit_hook), reinterpret_cast<void **>(&atexit_orig)) &&
            hook("background wave data", ctor, reinterpret_cast<void *>(ctor_hook), reinterpret_cast<void **>(&ctor_orig));
 }

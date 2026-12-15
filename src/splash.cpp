@@ -534,6 +534,8 @@ static void hide(Surface &s) {
 
 static void close_all() {
     closed = true;
+    sdvx_pace_stop();
+    iidx_pace_stop();
     shell_stop = true;
     if (shell_wake) SetEvent(shell_wake);
     hand_back_all();
@@ -604,9 +606,9 @@ static void tick() {
     double fade = 1.0;
     if (finish_at >= 0) {
         double d = t - finish_at;
-        p = progress_at_finish + (1.0 - progress_at_finish) * std::min(1.0, d / 0.25);
-        if (d > 0.25) fade = std::max(0.0, 1.0 - (d - 0.25) / 0.3);
-        if (d > 0.55) {
+        p = progress_at_finish + (1.0 - progress_at_finish) * std::min(1.0, d / 0.08);
+        if (d > 0.08) fade = std::max(0.0, 1.0 - (d - 0.08) / 0.12);
+        if (d > 0.20) {
             close_all();
             return;
         }
@@ -642,7 +644,7 @@ static void tick() {
     if (have_main) last_main = game.main;
     if (d3d > 0 && splash_d3d_covering(0)) have_main = early = false;
     if (d3d > 1 && splash_d3d_covering(1)) have_sub = false;
-    if (finish_at >= 0 && t - finish_at >= 0.25) have_main = have_sub = early = false;
+    if (finish_at >= 0 && t - finish_at >= 0.08) have_main = have_sub = early = false;
     if (have_main) {
         covers(main_surface, "main");
         present(main_surface, game.main, alpha, p, status, main_hwnd);
@@ -899,7 +901,10 @@ static DWORD WINAPI splash_thread(LPVOID) {
     show_hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, on_show, GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
     order_hook = SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, nullptr, on_order, GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
     focus_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, on_order, GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
-    if (HANDLE h = CreateThread(nullptr, 0, art_thread, nullptr, 0, nullptr)) CloseHandle(h);
+    if (HANDLE h = CreateThread(nullptr, 0, art_thread, nullptr, 0, nullptr)) {
+        SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
+        CloseHandle(h);
+    }
     shell_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (HANDLE h = CreateThread(nullptr, 0, shell_thread, nullptr, 0, nullptr)) CloseHandle(h);
     tick();
@@ -924,9 +929,19 @@ void splash_start() {
     if (HANDLE h = CreateThread(nullptr, 0, splash_thread, nullptr, 0, nullptr)) CloseHandle(h);
 }
 
-void splash_finish() { finished = true; }
+void splash_finish() {
+    sdvx_pace_stop();
+    iidx_pace_stop();
+    splash_d3d_throttle_present(false);
+    finished = true;
+}
 
-void splash_abort() { aborted = true; }
+void splash_abort() {
+    sdvx_pace_stop();
+    iidx_pace_stop();
+    splash_d3d_throttle_present(false);
+    aborted = true;
+}
 
 void splash_monitor(double hz, double done, bool measuring) {
     if (!started || finished) return;

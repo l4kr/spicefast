@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <mfapi.h>
 #include <mfidl.h>
+#include <cstring>
 
 #include "fixes.h"
 #include "scan.h"
@@ -72,6 +73,53 @@ static bool apply(const Module &game) {
         }
     }
     if (font_preload_key) fb_log(SPICE_SDK_LOG_LEVEL_INFO, "skip music font preload: on");
+    if (game.rdata) {
+        const char *aka_prefix = "AkaNameFontUtility::PreloadAllCharacters";
+        Pattern aka_str;
+        for (const char *c = aka_prefix; *c; c++) {
+            aka_str.bytes.push_back(static_cast<uint8_t>(*c));
+            aka_str.mask.push_back(true);
+        }
+        auto aka_hits = find_all(game.rdata, game.rdata_size, aka_str);
+        if (aka_hits.size() == 1 && (aka_hits[0] == game.rdata || aka_hits[0][-1] == 0)) {
+            auto arefs = find_rip_refs(game, aka_hits[0]);
+            const uint8_t *fn = nullptr;
+            size_t flen = 0;
+            if (arefs.size() == 1 && function_of(arefs[0], fn, flen)) {
+                Pattern call_pat;
+                parse_pattern("E8 ?? ?? ?? ?? 4D 8B 0F 4D 85 C9 74", call_pat);
+                if (auto at = find_unique(fn, flen, call_pat)) {
+                    uint8_t nops[5] = {0x90, 0x90, 0x90, 0x90, 0x90};
+                    if (patch_bytes("akaname font preload", at, nops, sizeof(nops)))
+                        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "skip akaname font preload: on");
+                }
+            }
+        }
+        auto acm = find_cstring(game, "AppealCardMessage Font TextureUsage = %2.2f%%, CharacterMemoryUsage = %2.2f%%");
+        auto acm_refs = acm ? find_rip_refs(game, acm) : std::vector<const uint8_t *>{};
+        Pattern jle_pat;
+        parse_pattern("44 8B EF 39 78 40 0F 8E ?? ?? ?? ??", jle_pat);
+        std::vector<const uint8_t *> seen_fns;
+        int acm_patched = 0;
+        for (auto ref : acm_refs) {
+            const uint8_t *acm_fn = nullptr;
+            size_t acm_len = 0;
+            if (!function_of(ref, acm_fn, acm_len)) continue;
+            bool dup = false;
+            for (auto sfn : seen_fns) dup |= (sfn == acm_fn);
+            if (dup) continue;
+            seen_fns.push_back(acm_fn);
+            if (auto at = find_unique(acm_fn, acm_len, jle_pat)) {
+                int32_t rel = 0;
+                std::memcpy(&rel, at + 8, 4);
+                int32_t jmp_rel = rel + 1;
+                uint8_t jmp[6] = {0xE9, 0, 0, 0, 0, 0x90};
+                std::memcpy(jmp + 1, &jmp_rel, 4);
+                if (patch_bytes("appeal card font preload", at + 6, jmp, sizeof(jmp))) acm_patched++;
+            }
+        }
+        if (acm_patched > 0) fb_log(SPICE_SDK_LOG_LEVEL_INFO, "skip appeal card font preload: on (%d)", acm_patched);
+    }
     return hook("camera", getter, reinterpret_cast<void *>(get_int_hook), reinterpret_cast<void **>(&get_int_orig));
 }
 

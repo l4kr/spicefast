@@ -1,3 +1,4 @@
+#include <windows.h>
 #include <cstring>
 
 #include "fixes.h"
@@ -19,6 +20,8 @@ static thread_local uint8_t *ticking = nullptr;
 static thread_local bool injected = false;
 static thread_local int32_t saved_frames = 0;
 static bool logged = false;
+static LONGLONG wait_start = 0;
+static LARGE_INTEGER wait_freq{};
 
 static int32_t __cdecl status_hook(void *a, int32_t *downloading, void *c) {
     int32_t ret = status_orig(a, downloading, c);
@@ -32,10 +35,22 @@ static int32_t __cdecl status_hook(void *a, int32_t *downloading, void *c) {
 static uintptr_t __fastcall update_hook(uint8_t *self, uintptr_t flag, void *arg) {
     auto frames = reinterpret_cast<int32_t *>(self + frames_offset);
     injected = false;
-    if (*reinterpret_cast<int32_t *>(self + phase_offset) == 0 && server_data_ready(get_updater())) {
-        saved_frames = *frames;
-        *frames = 0x3FFFFFFF;
-        injected = true;
+    if (*reinterpret_cast<int32_t *>(self + phase_offset) == 0) {
+        if (server_data_ready(get_updater())) {
+            saved_frames = *frames;
+            *frames = 0x3FFFFFFF;
+            injected = true;
+        } else {
+            if (!wait_freq.QuadPart) QueryPerformanceFrequency(&wait_freq);
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            if (!wait_start) wait_start = now.QuadPart;
+            int32_t paced = int32_t(double(now.QuadPart - wait_start) * 60.0 / double(wait_freq.QuadPart));
+            if (*frames > paced) *frames = paced;
+            Sleep(1);
+        }
+    } else {
+        wait_start = 0;
     }
     ticking = self;
     uintptr_t ret = update_orig(self, flag, arg);

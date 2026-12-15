@@ -55,6 +55,7 @@ static std::deque<std::unique_ptr<Job>> jobs;
 static std::unordered_multimap<uint64_t, Job *> prefetched;
 static std::vector<std::vector<uint8_t>> files;
 static bool workers_started = false;
+static int active_prefetched_banks = 0;
 static std::atomic<bool> prefetch_started{false};
 static std::atomic<bool> boot_ended{false};
 static std::atomic<bool> prefetch_running{false};
@@ -212,15 +213,25 @@ static void prefetch(const std::vector<std::string> &paths) {
 
 static std::vector<std::string> learned_banks() {
     std::vector<std::string> learned;
+    std::unordered_map<std::string, int> counts;
     std::ifstream in(list_path);
-    for (std::string line; std::getline(in, line);)
-        if (!line.empty()) learned.push_back(line);
+    for (std::string line; std::getline(in, line);) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (line.size() < 4 || _stricmp(line.c_str() + line.size() - 4, ".s3p") != 0) continue;
+        if (counts[line]++ < 4) learned.push_back(std::move(line));
+    }
     return learned;
 }
 
 static void remember_path(const char *path) {
+    if (!path) return;
+    std::string p(path);
+    if (p.size() < 4 || _stricmp(p.c_str() + p.size() - 4, ".s3p") != 0) return;
     std::lock_guard<std::mutex> g(m);
-    seen_paths.emplace_back(path);
+    int c = 0;
+    for (const auto &s : seen_paths)
+        if (s == p) c++;
+    if (c < 4) seen_paths.push_back(std::move(p));
 }
 
 static std::vector<std::string> prefetch_paths;
@@ -234,12 +245,6 @@ void sound_prefetch_start() {
     if (!fs_open || !fs_read || !fs_close || list_path.empty()) return;
     if (prefetch_started.exchange(true)) return;
     start_workers();
-    std::wstring pcm = list_path.substr(0, list_path.find_last_of(L'\\') + 1) + L"pcm\\*.mfc";
-    WIN32_FIND_DATAW fd;
-    HANDLE any = FindFirstFileW(pcm.c_str(), &fd);
-    bool cached = any != INVALID_HANDLE_VALUE;
-    if (cached) FindClose(any);
-    if (cached) return;
     auto paths = learned_banks();
     if (paths.empty()) paths = default_banks;
     if (paths.empty()) return;
@@ -305,72 +310,126 @@ static void *__fastcall bank_hook(void *out, void *data, void *a3, uint32_t flag
     Bank bank;
     std::vector<std::unique_ptr<Job>> own;
     int hits = 0;
-    {
-        std::vector<uint64_t> hashes;
-        for (auto &e : entries) hashes.push_back(hash_bytes(e.first, e.second));
-        std::lock_guard<std::mutex> g(m);
-        for (size_t i = 0; i < entries.size(); i++) {
-            Job *job = find_prefetched(entries[i].first, entries[i].second, hashes[i]);
-            if (job) {
-                hits++;
-            } else {
-                own.push_back(std::make_unique<Job>());
-                job = own.back().get();
-                job->data = entries[i].first;
-                job->size = entries[i].second;
-                job->hash = hashes[i];
+    bool used_prefetch = false;
+    struct BankGuard {
+        Bank *b;
+        std::vector<std::unique_ptr<Job>> *own;
+        bool *used_prefetch;
+        ~BankGuard() {
+            active = nullptr;
+            {
+                std::lock_guard<std::mutex> g(m);
+                for (auto &job : *own) {
+                    queue.erase(std::remove(queue.begin(), queue.end(), job.get()), queue.end());
+                    if (job->state == 0) {
+                        job->failed = true;
+                        job->state = 2;
+                    }
+                }
             }
-            bank.map.push_back({entries[i], job});
+            for (auto &entry : b->map) {
+                Job &job = *entry.second;
+                if (job.taken) continue;
+                wait_done(job);
+                if (!job.failed) release(job.result);
+                job.taken = true;
+            }
+            if (*used_prefetch) {
+                std::lock_guard<std::mutex> g(m);
+                active_prefetched_banks--;
+                cv.notify_all();
+            }
         }
-        for (auto it = own.rbegin(); it != own.rend(); ++it) queue.push_front(it->get());
-    }
-    cv.notify_all();
-
-    active = &bank;
-    void *ret = bank_orig(out, data, a3, flags);
-    active = nullptr;
-    for (auto &entry : bank.map) {
-        Job &job = *entry.second;
-        if (job.taken) continue;
-        wait_done(job);
-        if (!job.failed) release(job.result);
-        job.taken = true;
-    }
+    };
+    void *ret = nullptr;
     {
-        std::lock_guard<std::mutex> g(m);
-        for (auto &job : own) queue.erase(std::remove(queue.begin(), queue.end(), job.get()), queue.end());
+        BankGuard guard{&bank, &own, &used_prefetch};
+        {
+            std::vector<uint64_t> hashes;
+            for (auto &e : entries) hashes.push_back(hash_bytes(e.first, e.second));
+            std::lock_guard<std::mutex> g(m);
+            for (size_t i = 0; i < entries.size(); i++) {
+                Job *job = find_prefetched(entries[i].first, entries[i].second, hashes[i]);
+                if (job) {
+                    hits++;
+                } else {
+                    own.push_back(std::make_unique<Job>());
+                    job = own.back().get();
+                    job->data = entries[i].first;
+                    job->size = entries[i].second;
+                    job->hash = hashes[i];
+                }
+                bank.map.push_back({entries[i], job});
+            }
+            if (hits > 0) {
+                active_prefetched_banks++;
+                used_prefetch = true;
+            }
+            for (auto it = own.rbegin(); it != own.rend(); ++it) queue.push_front(it->get());
+        }
+        cv.notify_all();
+        active = &bank;
+        ret = bank_orig(out, data, a3, flags);
     }
     QueryPerformanceCounter(&t1);
     reused += hits;
     fb_log(SPICE_SDK_LOG_LEVEL_MISC, "sound bank: %zu sounds, %d prefetched, %.3fs", entries.size(), hits,
            double(t1.QuadPart - t0.QuadPart) / f.QuadPart);
+    sdvx_pump_main();
     return ret;
 }
 
 void sound_boot_finished() {
     boot_ended.store(true);
-    std::vector<Job *> leftover;
+    std::vector<Job *> running_leftover;
+    std::vector<Job *> finished_leftover;
     std::vector<std::string> paths_to_save;
+    size_t unused_count = 0;
     {
         std::unique_lock<std::mutex> g(m);
         cv.wait(g, [] { return !prefetch_running.load(); });
         paths_to_save = seen_paths;
-        for (auto &p : prefetched)
-            if (!p.second->claimed) {
-                p.second->claimed = true;
-                leftover.push_back(p.second);
+        for (auto &p : prefetched) {
+            Job *job = p.second;
+            if (job->claimed) continue;
+            job->claimed = true;
+            unused_count++;
+            if (job->state == 0) {
+                queue.erase(std::remove(queue.begin(), queue.end(), job), queue.end());
+                job->failed = true;
+                job->state = 2;
+            } else if (job->state == 1) {
+                running_leftover.push_back(job);
+            } else if (!job->failed) {
+                finished_leftover.push_back(job);
             }
+        }
         prefetched.clear();
     }
     if (!paths_to_save.empty() && !list_path.empty()) {
         std::ofstream out(list_path, std::ios::trunc);
         for (auto &p : paths_to_save) out << p << "\n";
     }
-    for (Job *job : leftover) {
-        wait_done(*job);
-        if (!job->failed) release(job->result);
+    for (Job *job : running_leftover) {
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait(lk, [&] { return job->state == 2; });
+        if (!job->failed) finished_leftover.push_back(job);
     }
-    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "sound prefetch: %d sounds reused, %zu unused", reused.load(), leftover.size());
+    for (Job *job : finished_leftover) release(job->result);
+    {
+        std::unique_lock<std::mutex> g(m);
+        cv.wait(g, [] {
+            if (active_prefetched_banks > 0) return false;
+            for (const auto &j : jobs)
+                if (j->state == 1) return false;
+            return true;
+        });
+        for (const auto &j : jobs) queue.erase(std::remove(queue.begin(), queue.end(), j.get()), queue.end());
+        jobs.clear();
+        files.clear();
+        files.shrink_to_fit();
+    }
+    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "sound prefetch: %d sounds reused, %zu unused", reused.load(), unused_count);
     mfcache_report();
 }
 

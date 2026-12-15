@@ -11,6 +11,10 @@ using StateFn = bool(__fastcall *)(uint8_t *manager);
 
 static BreakFn set_break_orig = nullptr;
 static BreakFn clear_break_orig = nullptr;
+static BreakFn game_set_break_orig = nullptr;
+static BreakFn game_clear_break_orig = nullptr;
+using SleepFn = void(WINAPI *)(DWORD);
+static SleepFn game_sleep_orig = nullptr;
 using TimeFn = int64_t(__cdecl *)();
 
 static StateFn state_orig = nullptr;
@@ -50,6 +54,67 @@ static BOOL WINAPI clear_break_hook(HANDLE h) {
     BOOL ok = clear_break_orig(h);
     emulated_break = observe(h, ok);
     return ok;
+}
+
+static BOOL WINAPI game_set_break_hook(HANDLE h) {
+    BOOL ok = game_set_break_orig(h);
+    emulated_break = observe(h, ok);
+    return ok;
+}
+
+static BOOL WINAPI game_clear_break_hook(HANDLE h) {
+    BOOL ok = game_clear_break_orig(h);
+    emulated_break = observe(h, ok);
+    return ok;
+}
+
+static void WINAPI game_break_sleep(DWORD ms) {
+    bool skip = emulated_break;
+    emulated_break = false;
+    if (!skip && game_sleep_orig) game_sleep_orig(ms);
+}
+
+static bool patch_game_com_break(const Module &game) {
+    auto s1 = find_cstring(game, "[ SetCommBreak ] end.\n");
+    auto s2 = find_cstring(game, "[ ClearCommBreak ] end.\n");
+    if (!s1 || !s2) return false;
+    auto r1 = find_rip_refs(game, s1);
+    auto r2 = find_rip_refs(game, s2);
+    if (r1.size() != 1 || r2.size() != 1) return false;
+    const uint8_t *fn = nullptr, *fn2 = nullptr;
+    size_t len = 0, len2 = 0;
+    if (!function_of(r1[0], fn, len) || !function_of(r2[0], fn2, len2) || fn != fn2) return false;
+    void **set_slot = find_iat_slot(game, "KERNEL32.dll", "SetCommBreak");
+    void **clear_slot = find_iat_slot(game, "KERNEL32.dll", "ClearCommBreak");
+    void **sleep_slot = find_iat_slot(game, "KERNEL32.dll", "Sleep");
+    if (!set_slot || !clear_slot || !sleep_slot) return false;
+    Pattern p250, p200;
+    parse_pattern("B9 FA 00 00 00 FF 15 ?? ?? ?? ??", p250);
+    parse_pattern("B9 C8 00 00 00 FF 15 ?? ?? ?? ??", p200);
+    auto h1 = find_all(fn, len, p250);
+    auto h2 = find_all(fn, len, p200);
+    if (h1.size() != 1 || h2.size() != 1) return false;
+    const uint8_t *c1 = h1[0] + 5;
+    const uint8_t *c2 = h2[0] + 5;
+    if (rel32_target(c1, 2, 6) != reinterpret_cast<const uint8_t *>(sleep_slot)) return false;
+    if (rel32_target(c2, 2, 6) != reinterpret_cast<const uint8_t *>(sleep_slot)) return false;
+    if (!patch_iat(set_slot, reinterpret_cast<void *>(game_set_break_hook), reinterpret_cast<void **>(&game_set_break_orig))) return false;
+    if (!patch_iat(clear_slot, reinterpret_cast<void *>(game_clear_break_hook), reinterpret_cast<void **>(&game_clear_break_orig))) return false;
+    if (g_dry_run) {
+        return patch_bytes("com2 break sleep", c1, nullptr, 0) && patch_bytes("com2 break sleep", c2, nullptr, 0);
+    }
+    game_sleep_orig = reinterpret_cast<SleepFn>(*sleep_slot);
+    auto patch_call = [](const uint8_t *site) {
+        auto thunk = near_jump(site, reinterpret_cast<const void *>(&game_break_sleep));
+        if (!thunk) return false;
+        int64_t diff = thunk - (site + 5);
+        if (diff < INT32_MIN || diff > INT32_MAX) return false;
+        uint8_t code[6] = {0xE8, 0, 0, 0, 0, 0x90};
+        int32_t disp = static_cast<int32_t>(diff);
+        std::memcpy(code + 1, &disp, 4);
+        return patch_bytes("com2 break sleep", site, code, sizeof(code));
+    };
+    return patch_call(c1) && patch_call(c2);
 }
 
 static bool __fastcall state_hook(uint8_t *manager) {
@@ -102,7 +167,7 @@ static std::vector<const uint8_t *> find_sync(const Module &iob) {
     return fns;
 }
 
-static bool apply(const Module &) {
+static bool apply(const Module &game) {
     Module iob = load_module(L"libaio-iob.dll");
     Module aio = load_module(L"libaio.dll");
     if (!iob.text || !aio.text) return false;
@@ -142,6 +207,7 @@ static bool apply(const Module &) {
     void *sync_hooks[] = {reinterpret_cast<void *>(&sync_hook<0>), reinterpret_cast<void *>(&sync_hook<1>)};
     auto sync = find_sync(iob);
     for (size_t i = 0; i < sync.size(); i++) hook("card reader sync", sync[i], sync_hooks[i], reinterpret_cast<void **>(&sync_orig[i]));
+    patch_game_com_break(game);
     return true;
 }
 

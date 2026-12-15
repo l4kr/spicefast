@@ -33,6 +33,7 @@ public:
     void add(const uint8_t *comp, uint32_t comp_len, uint32_t dec_len, int group);
     void start();
     void stop();
+    void wait_drained();
     void advance(int group);
     Stats stats();
 
@@ -50,7 +51,9 @@ private:
     std::deque<Entry> entries_;
     std::unordered_multimap<uint64_t, Entry *> index_;
     size_t next_ = 0;
+    size_t active_taken_ = 0;
     bool running_ = false;
+    bool stopped_ = false;
     std::vector<std::thread> threads_;
     Stats stats_;
 };
@@ -71,6 +74,8 @@ private:
     bool verify_;
     bool tried_ = false;
     LzPrefetch::Entry *entry_ = nullptr;
+    const uint8_t *bound_buf_ = nullptr;
+    uint32_t bound_len_ = 0;
     uint32_t consumed_ = 0, produced_ = 0;
     uint8_t *chunk_end_ = nullptr;
     std::vector<uint8_t> pending_;

@@ -76,3 +76,48 @@ const uint8_t *rel32_target(const uint8_t *insn, size_t disp_offset, size_t insn
     std::memcpy(&disp, insn + disp_offset, sizeof(disp));
     return insn + insn_len + disp;
 }
+
+bool has_external_hook(const uint8_t *fn, const uint8_t *text, size_t text_size, const uint8_t *rdata, size_t rdata_size) {
+    if (!fn || !text || fn < text || text_size < 14 || static_cast<size_t>(fn - text) > text_size - 14) return true;
+    const uint8_t *text_end = text + text_size;
+    if (fn[0] == 0xCC) return true;
+    if (fn[0] == 0xE9) {
+        const uint8_t *dst = rel32_target(fn, 1, 5);
+        return dst < text || dst >= text_end;
+    }
+    if (fn[0] == 0xEB) {
+        int8_t disp = static_cast<int8_t>(fn[1]);
+        const uint8_t *dst = fn + 2 + disp;
+        return disp < 0 || dst < text || dst >= text_end;
+    }
+    if (fn[0] == 0xFF && fn[1] == 0x25) {
+        const uint8_t *slot = rel32_target(fn, 2, 6);
+        return !rdata || rdata_size < 8 || slot < rdata || static_cast<size_t>(slot - rdata) > rdata_size - 8;
+    }
+    if (fn[0] == 0x48 && fn[1] == 0xB8 && fn[10] == 0xFF && fn[11] == 0xE0) return true;
+    if (fn[0] == 0x49 && fn[1] == 0xBA && fn[10] == 0x41 && fn[11] == 0xFF && fn[12] == 0xE2) return true;
+    if (fn[0] == 0x68 && (fn[5] == 0xC3 || (fn[5] == 0xC7 && fn[6] == 0x44 && fn[7] == 0x24 && fn[8] == 0x04 && fn[13] == 0xC3))) return true;
+    return false;
+}
+
+bool hook_targets(const uint8_t *fn, const void *detour) {
+    if (!fn || !detour) return false;
+    const uint8_t *cur = fn;
+    for (int hops = 0; hops < 3; hops++) {
+        if (cur == static_cast<const uint8_t *>(detour)) return true;
+        if (cur[0] == 0xE9) {
+            cur = rel32_target(cur, 1, 5);
+        } else if (cur[0] == 0xEB) {
+            cur = cur + 2 + static_cast<int8_t>(cur[1]);
+        } else if (cur[0] == 0xFF && cur[1] == 0x25) {
+            const uint8_t *slot = rel32_target(cur, 2, 6);
+            const uint8_t *next = nullptr;
+            std::memcpy(&next, slot, sizeof(next));
+            if (!next) return false;
+            cur = next;
+        } else {
+            return false;
+        }
+    }
+    return cur == static_cast<const uint8_t *>(detour);
+}
