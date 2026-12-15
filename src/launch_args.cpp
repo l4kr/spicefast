@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cwctype>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -13,13 +14,15 @@ static std::wstring trimmed(std::wstring path) {
     return path;
 }
 
-static bool is_utility_flag(const wchar_t *arg) {
+static bool is_flag(const wchar_t *arg, std::initializer_list<const wchar_t *> names) {
     if (!arg || arg[0] != L'-') return false;
     while (*arg == L'-') arg++;
-    return _wcsicmp(arg, L"cfg") == 0;
+    for (auto name : names)
+        if (_wcsicmp(arg, name) == 0) return true;
+    return false;
 }
 
-bool is_utility_cmdline(const wchar_t *cmdline) {
+static bool has_flag(const wchar_t *cmdline, std::initializer_list<const wchar_t *> names) {
     if (!cmdline) return false;
     const wchar_t *p = cmdline;
     int index = 0;
@@ -36,11 +39,15 @@ bool is_utility_cmdline(const wchar_t *cmdline) {
             }
             token += *p++;
         }
-        if (index > 0 && is_utility_flag(token.c_str())) return true;
+        if (index > 0 && is_flag(token.c_str(), names)) return true;
         index++;
     }
     return false;
 }
+
+bool is_utility_cmdline(const wchar_t *cmdline) { return has_flag(cmdline, {L"cfg"}); }
+
+bool warm_up_safe(const wchar_t *cmdline, bool unisintr) { return !unisintr && !has_flag(cmdline, {L"pebprint", L"automap", L"netdump"}); }
 
 std::wstring instance_lock_name(const std::wstring &spice_path) {
     std::wstring full = spice_path;

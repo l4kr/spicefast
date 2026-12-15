@@ -7,7 +7,7 @@
 #include "spicesdk.h"
 
 using BreakFn = BOOL(WINAPI *)(HANDLE);
-using StateFn = bool(__fastcall *)(uint8_t *manager);
+using StateFn = uint64_t(__fastcall *)(uint8_t *manager);
 
 static BreakFn set_break_orig = nullptr;
 static BreakFn clear_break_orig = nullptr;
@@ -24,7 +24,7 @@ static uint32_t deadline_offset = 0;
 static uint8_t *volatile emulated_manager = nullptr;
 static thread_local bool emulated_break = false;
 
-static bool is_emulated(HANDLE h) {
+bool spice_emulated_handle(HANDLE h) {
     auto p = reinterpret_cast<uintptr_t>(h);
     if (p < 0x10000 || (p & 7)) return false;
     MEMORY_BASIC_INFORMATION mbi{};
@@ -39,7 +39,7 @@ static bool is_emulated(HANDLE h) {
 
 static bool observe(HANDLE h, BOOL ok) {
     DWORD err = GetLastError();
-    bool emulated = ok && is_emulated(h);
+    bool emulated = ok && spice_emulated_handle(h);
     SetLastError(err);
     return emulated;
 }
@@ -117,9 +117,9 @@ static bool patch_game_com_break(const Module &game) {
     return patch_call(c1) && patch_call(c2);
 }
 
-static bool __fastcall state_hook(uint8_t *manager) {
+static uint64_t __fastcall state_hook(uint8_t *manager) {
     emulated_break = false;
-    bool done = state_orig(manager);
+    uint64_t done = state_orig(manager);
     if (emulated_break) {
         *reinterpret_cast<int64_t *>(manager + deadline_offset) = 0;
         emulated_manager = manager;
@@ -128,8 +128,8 @@ static bool __fastcall state_hook(uint8_t *manager) {
 }
 
 template <int I>
-static bool __fastcall sync_hook(uint8_t *manager) {
-    bool done = sync_orig[I](manager);
+static uint64_t __fastcall sync_hook(uint8_t *manager) {
+    uint64_t done = sync_orig[I](manager);
     if (manager == emulated_manager) {
         auto &deadline = *reinterpret_cast<int64_t *>(manager + deadline_offset);
         int64_t left = deadline - now_ms();
@@ -185,16 +185,23 @@ static bool apply(const Module &game) {
     size_t len;
     if (!function_of(at, fn, len)) return false;
     Pattern line_break;
-    parse_pattern("48 8B 8F ?? ?? 00 00 48 8B 01 ?? ?? ?? 48 8D 54 24 ?? FF 50 40", line_break);
-    if (find_all(fn, len, line_break).size() != 2) return false;
+    parse_pattern("48 8B 8F ?? ?? 00 00 48 8B 01 ?? ?? ?? 48 8D 54 24 ?? FF 50 ??", line_break);
+    int with_slot[2] = {};
+    for (auto b : find_all(fn, len, line_break)) {
+        if (b[20] == 0x40) with_slot[0]++;
+        if (b[20] == 0x48) with_slot[1]++;
+    }
+    if ((with_slot[0] == 2) == (with_slot[1] == 2)) return false;
 
     Pattern settle;
-    parse_pattern("48 05 B8 0B 00 00 48 89 87", settle);
+    parse_pattern("48 05 ?? ?? 00 00 48 89 87", settle);
     int settles = 0;
     for (auto s : find_all(fn, len, settle)) {
-        uint32_t off;
+        if (s + 13 > fn + len) continue;
+        uint32_t off, wait;
         std::memcpy(&off, s + 9, 4);
-        if (off == deadline_offset) settles++;
+        std::memcpy(&wait, s + 2, 4);
+        if (off == deadline_offset && (wait == 3000 || wait == 5000)) settles++;
     }
     if (settles == 0) return false;
 

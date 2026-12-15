@@ -28,6 +28,8 @@ void fb_log(int, const char *fmt, ...) {
     std::printf("\n");
 }
 
+double fb_uptime() { return GetTickCount64() / 1000.0; }
+
 static const int W = 270, H = 480;
 static const uint32_t art = 0xc03020, game = 0x0000ff;
 
@@ -87,6 +89,8 @@ int main() {
         return 1;
     }
     splash_d3d_arm();
+    splash_d3d_warm_driver();
+    splash_d3d_warm_driver();
     WNDCLASSW wc{};
     wc.lpfnWndProc = DefWindowProcW;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -115,6 +119,8 @@ int main() {
     HMODULE self = GetModuleHandleW(nullptr), owner = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>((*reinterpret_cast<void ***>(d3d))[20]), &owner);
     check(owner == self, "the loading screen watches the game create its display");
+    for (int i = 0; i < 300 && splash_d3d_warm_holding(); i++) Sleep(10);
+    check(!splash_d3d_warm_holding(), "a driver warm-up racing the game's own display gives its device back");
     SIZE sizes[4];
     check(splash_d3d_heads(sizes, 4) == 1, "a windowed game gets the loading screen drawn inside its own display");
     check(splash_d3d_attach(dev, true), "the loading screen stays attached to the game's display");

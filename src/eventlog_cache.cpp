@@ -79,6 +79,10 @@ BOOL EventLogCache::read(ReadEventLogFn real, HANDLE h, DWORD flg, DWORD offset,
         }
         return real(h, flg, offset, buf, size, got, need);
     }
+    if (!buf) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (size < first) {
         if (got) *got = 0;
         if (need) *need = first;
@@ -86,7 +90,7 @@ BOOL EventLogCache::read(ReadEventLogFn real, HANDLE h, DWORD flg, DWORD offset,
         return FALSE;
     }
     DWORD total = 0;
-    for (DWORD l = first; l && total + l <= size; l = pos < len ? record_at(pos) : 0) {
+    for (DWORD l = first; l && l <= size - total; l = pos < len ? record_at(pos) : 0) {
         std::memcpy(static_cast<uint8_t *>(buf) + total, view + pos, l);
         total += l;
         pos += l;

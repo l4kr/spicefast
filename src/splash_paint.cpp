@@ -4,14 +4,27 @@
 #include <string>
 #include <vector>
 
-static const SplashTheme vortex{1080, 1920, 74, 0x050a06, 0x020604, 0x2a4a2c, 0x06100a, 0x1fbf4a, 0xc8ff3c, 0xeaffc0, 0xdcf6cc, 0.72};
-static const SplashTheme iidx{1920, 1080, 50, 0x07040d, 0x030108, 0x4a2a6e, 0x0c0616, 0x8c3cff, 0xff6ad5, 0xffe2f6, 0xf3e4ff, 0.0};
+static const SplashTheme vortex{1080, 1920, 74, 0x050a06, 0x020604, 0x2a4a2c, 0x06100a, 0x1fbf4a, 0xc8ff3c, 0xeaffc0, 0xdcf6cc, 0.72, 0.25, 0.3};
+static const SplashTheme iidx{1920, 1080, 50, 0x07040d, 0x030108, 0x4a2a6e, 0x0c0616, 0x8c3cff, 0xff6ad5, 0xffe2f6, 0xf3e4ff, 0.0, 0.25, 0.3};
+static const SplashTheme gitadora{1920, 1080, 50, 0x1c1036, 0x130a28, 0x6a4fc4, 0x22143f, 0x7b4dff, 0xff8a2b, 0xffe6cc, 0xf2ecff, 0.85, 0.08, 0.12, true};
 static const SplashTheme *current = &vortex;
 
 const SplashTheme &vortex_theme() { return vortex; }
 const SplashTheme &iidx_theme() { return iidx; }
+const SplashTheme &gitadora_theme() { return gitadora; }
 void splash_set_theme(const SplashTheme &theme) { current = &theme; }
 const SplashTheme &splash_theme() { return *current; }
+
+double splash_fade_start(const SplashTheme &theme) { return theme.fill_while_fading ? 0.0 : theme.finish_fill; }
+
+SplashFinish splash_finish(const SplashTheme &theme, double since) {
+    SplashFinish f;
+    double start = splash_fade_start(theme);
+    f.fill = std::min(1.0, std::max(0.0, since) / theme.finish_fill);
+    if (since > start) f.alpha = std::max(0.0, 1.0 - (since - start) / theme.finish_fade);
+    f.closed = since > std::max(theme.finish_fill, start + theme.finish_fade);
+    return f;
+}
 
 SplashLayout splash_layout(int w, int h) {
     SplashLayout l;

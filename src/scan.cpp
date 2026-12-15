@@ -1,6 +1,13 @@
 #include "scan.h"
+#include <windows.h>
+#include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <sstream>
+
+#include "hash_memo.h"
 
 static int hexval(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -40,7 +47,213 @@ static const uint8_t code_rank[256] = {
     163, 57, 81, 62, 68, 7, 18, 38, 246, 211, 123, 202, 191, 59, 24, 69, 199, 113, 170, 216, 43, 34, 137, 135, 214, 158, 156, 97, 71, 105, 168, 250,
 };
 
+static std::vector<const uint8_t *> scan(const uint8_t *data, size_t size, const Pattern &p);
+
+namespace {
+
+struct Identity {
+    const uint8_t *begin;
+    uint64_t id;
+};
+
+thread_local ScanMemo *memo = nullptr;
+std::atomic<bool> recording{false};
+ScanMemoStats stats;
+std::vector<Identity> identities;
+std::vector<HMODULE> known_modules;
+std::mutex touched_lock;
+std::vector<std::pair<const uint8_t *, size_t>> touched;
+
+void blank(std::vector<uint8_t> &copy, uint32_t rva0, uint32_t rva, size_t n) {
+    if (rva + n <= rva0 || rva >= rva0 + copy.size()) return;
+    uint32_t from = rva < rva0 ? rva0 : rva;
+    uint64_t to = std::min<uint64_t>(uint64_t(rva) + n, uint64_t(rva0) + copy.size());
+    std::memset(copy.data() + (from - rva0), 0, size_t(to - from));
+}
+
+IMAGE_DATA_DIRECTORY image_dir(const IMAGE_NT_HEADERS *nt, int i) {
+    auto &o = nt->OptionalHeader;
+    if (DWORD(i) >= o.NumberOfRvaAndSizes) return {};
+    auto d = o.DataDirectory[i];
+    if (!d.VirtualAddress || d.VirtualAddress >= o.SizeOfImage || d.Size > o.SizeOfImage - d.VirtualAddress) return {};
+    return d;
+}
+
+uint64_t section_identity(const uint8_t *base, const IMAGE_NT_HEADERS *nt, const IMAGE_SECTION_HEADER &sec) {
+    uint32_t rva0 = sec.VirtualAddress, image_size = nt->OptionalHeader.SizeOfImage;
+    if (rva0 >= image_size) return 0;
+    size_t n = std::min<size_t>(sec.Misc.VirtualSize, image_size - rva0);
+    std::vector<uint8_t> copy(base + rva0, base + rva0 + n);
+    auto rel = image_dir(nt, IMAGE_DIRECTORY_ENTRY_BASERELOC);
+    for (uint32_t p = 0; rel.VirtualAddress && p + sizeof(IMAGE_BASE_RELOCATION) <= rel.Size;) {
+        auto block = reinterpret_cast<const IMAGE_BASE_RELOCATION *>(base + rel.VirtualAddress + p);
+        if (block->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) || block->SizeOfBlock > rel.Size - p) break;
+        auto entries = reinterpret_cast<const WORD *>(block + 1);
+        size_t count = (block->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(WORD);
+        if (block->VirtualAddress + 0x1000 > rva0 && block->VirtualAddress < rva0 + n)
+            for (size_t i = 0; i < count; i++) {
+                int type = entries[i] >> 12;
+                uint32_t at = block->VirtualAddress + (entries[i] & 0xfff);
+                if (type == IMAGE_REL_BASED_DIR64) blank(copy, rva0, at, 8);
+                else if (type == IMAGE_REL_BASED_HIGHLOW) blank(copy, rva0, at, 4);
+            }
+        p += block->SizeOfBlock;
+    }
+    auto iat = image_dir(nt, IMAGE_DIRECTORY_ENTRY_IAT);
+    if (iat.VirtualAddress) blank(copy, rva0, iat.VirtualAddress, iat.Size);
+    auto cfg = image_dir(nt, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG);
+    constexpr size_t needed = offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, GuardCFDispatchFunctionPointer) + 8;
+    auto lc = reinterpret_cast<const IMAGE_LOAD_CONFIG_DIRECTORY64 *>(base + cfg.VirtualAddress);
+    if (cfg.VirtualAddress && cfg.Size >= needed && lc->Size >= needed) {
+        uint64_t image = uint64_t(base);
+        for (uint64_t va : {lc->GuardCFCheckFunctionPointer, lc->GuardCFDispatchFunctionPointer, lc->SecurityCookie})
+            if (va > image && va - image < image_size) blank(copy, rva0, uint32_t(va - image), 8);
+    }
+    return quick_hash(copy.data(), n) ^ (uint64_t(n) << 1) ^ (uint64_t(nt->FileHeader.TimeDateStamp) << 32);
+}
+
+bool section_of(const uint8_t *data, size_t size, const uint8_t *&begin, uint64_t &id) {
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(data), &mod) || !mod)
+        return false;
+    auto base = reinterpret_cast<const uint8_t *>(mod);
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + reinterpret_cast<const IMAGE_DOS_HEADER *>(base)->e_lfanew);
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    if (std::find(known_modules.begin(), known_modules.end(), mod) == known_modules.end()) {
+        known_modules.push_back(mod);
+        for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+            if (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE) continue;
+            identities.push_back({base + sec[i].VirtualAddress, section_identity(base, nt, sec[i])});
+        }
+    }
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        const uint8_t *s = base + sec[i].VirtualAddress;
+        size_t n = sec[i].Misc.VirtualSize;
+        if (data < s || size > n || size_t(data - s) > n - size) continue;
+        if (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE) return false;
+        begin = s;
+        for (auto &x : identities)
+            if (x.begin == s) {
+                id = x.id;
+                return true;
+            }
+        id = section_identity(base, nt, sec[i]);
+        identities.push_back({s, id});
+        return true;
+    }
+    return false;
+}
+
+uint64_t pattern_key(const Pattern &p) {
+    std::vector<uint8_t> mask(p.mask.begin(), p.mask.end());
+    return quick_hash(p.bytes.data(), p.bytes.size()) * 31 + quick_hash(mask.data(), mask.size());
+}
+
+bool matches(const uint8_t *at, const Pattern &p) {
+    for (size_t j = 0; j < p.bytes.size(); j++)
+        if (p.mask[j] && at[j] != p.bytes[j]) return false;
+    return true;
+}
+
+}
+
+void scan_memo_use(ScanMemo *m) {
+    memo = m;
+    stats = {};
+    identities.clear();
+    known_modules.clear();
+    std::lock_guard<std::mutex> g(touched_lock);
+    touched.clear();
+    recording = m != nullptr;
+}
+
+void scan_memo_touch(const void *p, size_t len) {
+    if (!recording || !p || !len) return;
+    std::lock_guard<std::mutex> g(touched_lock);
+    if (recording) touched.emplace_back(static_cast<const uint8_t *>(p), len);
+}
+
+ScanMemoStats scan_memo_stats() { return stats; }
+
+std::vector<const uint8_t *> find_remembered(const uint8_t *data, size_t size, uint64_t tag, size_t reach, const std::function<bool(const uint8_t *)> &check,
+                                             const std::function<std::vector<const uint8_t *>(size_t, size_t)> &search) {
+    const uint8_t *begin = nullptr;
+    uint64_t id = 0;
+    if (!memo || size == 0 || !section_of(data, size, begin, id)) return search(0, size);
+    ScanMemo::Ranges now;
+    {
+        std::lock_guard<std::mutex> g(touched_lock);
+        for (auto &[p, len] : touched) {
+            if (p + len <= data || p >= data + size) continue;
+            uint64_t from = uint64_t(std::max<ptrdiff_t>(0, (p - data) - ptrdiff_t(reach ? reach - 1 : 0)));
+            uint64_t to = std::min<uint64_t>(size, uint64_t((p + len) - data));
+            now.emplace_back(from, to);
+        }
+    }
+    ScanMemo::Key key{id, uint64_t(data - begin), uint64_t(size), tag};
+    std::vector<uint64_t> offsets;
+    ScanMemo::Ranges before;
+    if (memo->get(key, offsets, before)) {
+        ScanMemo::Ranges redo = now;
+        for (auto &r : before)
+            if (r.first < r.second && r.second <= size) redo.push_back(r);
+        std::sort(redo.begin(), redo.end());
+        ScanMemo::Ranges merged;
+        for (auto &r : redo) {
+            if (!merged.empty() && r.first <= merged.back().second) merged.back().second = std::max(merged.back().second, r.second);
+            else merged.push_back(r);
+        }
+        auto unsure = [&](uint64_t o) {
+            auto it = std::upper_bound(merged.begin(), merged.end(), std::make_pair(o, UINT64_MAX));
+            return it != merged.begin() && o < std::prev(it)->second;
+        };
+        std::vector<const uint8_t *> hits;
+        bool ok = true;
+        for (uint64_t o : offsets) {
+            if (o >= size) {
+                ok = false;
+                break;
+            }
+            if (unsure(o)) continue;
+            if (!check(data + o)) {
+                ok = false;
+                break;
+            }
+            hits.push_back(data + o);
+        }
+        if (ok) {
+            for (auto &r : merged) {
+                auto more = search(size_t(r.first), size_t(r.second));
+                hits.insert(hits.end(), more.begin(), more.end());
+            }
+            std::sort(hits.begin(), hits.end());
+            hits.erase(std::unique(hits.begin(), hits.end()), hits.end());
+            stats.hits++;
+            return hits;
+        }
+    }
+    auto hits = search(0, size);
+    offsets.clear();
+    for (auto h : hits) offsets.push_back(uint64_t(h - data));
+    memo->put(key, offsets, now);
+    stats.misses++;
+    return hits;
+}
+
 std::vector<const uint8_t *> find_all(const uint8_t *data, size_t size, const Pattern &p) {
+    size_t n = p.bytes.size();
+    if (!memo || n == 0 || size < n) return scan(data, size, p);
+    return find_remembered(
+        data, size, pattern_key(p), n, [&](const uint8_t *at) { return size_t(at - data) <= size - n && matches(at, p); },
+        [&](size_t from, size_t to) {
+            std::vector<const uint8_t *> out;
+            if (from >= to || from > size - n) return out;
+            size_t span = std::min(size, to + n - 1) - from;
+            return scan(data + from, span, p);
+        });
+}
+
+static std::vector<const uint8_t *> scan(const uint8_t *data, size_t size, const Pattern &p) {
     std::vector<const uint8_t *> hits;
     const size_t n = p.bytes.size();
     if (n == 0 || size < n) return hits;

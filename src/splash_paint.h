@@ -10,10 +10,21 @@ struct SplashTheme {
     int design_w, design_h, bar_percent;
     uint32_t ground, shade, edge, track, from, to, head, caption;
     double fade;
+    double finish_fill, finish_fade;
+    bool fill_while_fading = false;
 };
+
+struct SplashFinish {
+    double fill = 0, alpha = 1;
+    bool closed = false;
+};
+
+SplashFinish splash_finish(const SplashTheme &theme, double since);
+double splash_fade_start(const SplashTheme &theme);
 
 const SplashTheme &vortex_theme();
 const SplashTheme &iidx_theme();
+const SplashTheme &gitadora_theme();
 void splash_set_theme(const SplashTheme &theme);
 const SplashTheme &splash_theme();
 

@@ -88,6 +88,7 @@ static double now() {
 struct Found {
     std::vector<HWND> hwnds;
     std::vector<RECT> windows;
+    std::vector<std::wstring> titles;
     bool dialog = false;
 };
 
@@ -105,8 +106,11 @@ static BOOL CALLBACK find_game(HWND hwnd, LPARAM param) {
     }
     RECT r;
     if (GetWindowRect(hwnd, &r)) {
+        wchar_t title[16] = L"";
+        InternalGetWindowText(hwnd, title, 16);
         found->hwnds.push_back(hwnd);
         found->windows.push_back(r);
+        found->titles.push_back(title);
     }
     return TRUE;
 }
@@ -600,22 +604,22 @@ static void tick() {
         finish_at = t;
         progress_at_finish = pace.at(t);
         pace.reached(BootStep::end, t);
-        if (!timing_file.empty()) save_boot_timing(timing_file, pace.record());
+        if (!timing_file.empty() && !boot_was_incomplete()) save_boot_timing(timing_file, pace.record());
     }
     double p = pace.at(t);
     double fade = 1.0;
     if (finish_at >= 0) {
-        double d = t - finish_at;
-        p = progress_at_finish + (1.0 - progress_at_finish) * std::min(1.0, d / 0.08);
-        if (d > 0.08) fade = std::max(0.0, 1.0 - (d - 0.08) / 0.12);
-        if (d > 0.20) {
+        SplashFinish f = splash_finish(splash_theme(), t - finish_at);
+        p = progress_at_finish + (1.0 - progress_at_finish) * f.fill;
+        fade = f.alpha;
+        if (f.closed) {
             close_all();
             return;
         }
     }
     if (appeared_at >= 0) fade *= std::min(1.0, (t - appeared_at) / appear_time);
     BYTE alpha = BYTE(std::lround(255 * fade));
-    GameWindows game = classify_game_windows(found.windows);
+    GameWindows game = classify_game_windows(found.windows, found.titles);
     bool has_main = game.main_index >= 0;
     bool has_sub = game.sub_index >= 0;
     HWND main_hwnd = has_main ? found.hwnds[game.main_index] : nullptr;
@@ -644,7 +648,7 @@ static void tick() {
     if (have_main) last_main = game.main;
     if (d3d > 0 && splash_d3d_covering(0)) have_main = early = false;
     if (d3d > 1 && splash_d3d_covering(1)) have_sub = false;
-    if (finish_at >= 0 && t - finish_at >= 0.08) have_main = have_sub = early = false;
+    if (finish_at >= 0 && t - finish_at >= splash_fade_start(splash_theme())) have_main = have_sub = early = false;
     if (have_main) {
         covers(main_surface, "main");
         present(main_surface, game.main, alpha, p, status, main_hwnd);
@@ -836,7 +840,53 @@ static void iidx_art() {
     if (!title_bg.px.empty()) layers.push_back({&title_bg, 0, 0});
 }
 
+static Art art_canvas(int w, int h) {
+    Art c;
+    c.w = w;
+    c.h = h;
+    c.px.assign(size_t(w) * h, 0xff000000u);
+    return c;
+}
+
+static void put_art(Art &c, const Art &a, double s, double x, double y) {
+    if (!a.px.empty()) art_place(c, a, {s, 0, 0, s, x, y}, ArtBlend::Normal, 1.0, 0, c.h, 0);
+}
+
+static void gitadora_art() {
+    IfsArchive ifs;
+    if (!ifs_open(L"data\\product\\afp\\afp_title_10_c.ifs", ifs)) return;
+    Art bg = load_art(ifs, "tit_warning_bg");
+    if (bg.px.empty()) return;
+    Art guy = load_art(ifs, "tit_mchr02_00"), drums = load_art(ifs, "tit_mchr01_00"), lead = load_art(ifs, "tit_mchr00_00"), logo = load_art(ifs, "tit_logo_main");
+    title_bg = art_canvas(1920, 1080);
+    put_art(title_bg, bg, 1, 0, 0);
+    put_art(title_bg, guy, 1, 0, 85);
+    put_art(title_bg, drums, 1, 1259, 10);
+    put_art(title_bg, lead, 1, 73, 26);
+    put_art(title_bg, logo, 1, 522, 405);
+    layers.push_back({&title_bg, 0, 0});
+    sub_bg = art_canvas(800, 1280);
+    double cover = 1280.0 / bg.h;
+    put_art(sub_bg, bg, cover, (800 - bg.w * cover) / 2, 0);
+    put_art(sub_bg, lead, 1, -452, 1280 - lead.h);
+    double fit = 760.0 / std::max(1, logo.w);
+    put_art(sub_bg, logo, fit, 20, 1280 - logo.h * fit - 60);
+}
+
+static HANDLE art_go = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+
+void splash_art_go() {
+    if (art_go) SetEvent(art_go);
+}
+
 static DWORD WINAPI art_thread(LPVOID) {
+    if (current_game() == GameKind::Gitadora) {
+        if (art_go) WaitForSingleObject(art_go, 3000);
+        gitadora_art();
+        art_ready = true;
+        fb_log(SPICE_SDK_LOG_LEVEL_MISC, "loading screen art ready (%zu layers)", layers.size());
+        return 0;
+    }
     if (current_game() == GameKind::Iidx) {
         iidx_art();
         art_ready = true;
@@ -878,6 +928,9 @@ static DWORD WINAPI splash_thread(LPVOID) {
         if (current_game() == GameKind::Iidx) {
             usual.warm = boot_plan(6.5, 12.0, 18.4);
             usual.cold = boot_plan(6.9, 20.9, 24.7);
+        } else if (current_game() == GameKind::Gitadora) {
+            usual.warm = boot_plan(-1, -1, 4.0);
+            usual.cold = boot_plan(-1, -1, 9.0);
         }
         pace = BarPace(timing, usual);
         first_boot = timing.first;
@@ -942,6 +995,8 @@ void splash_abort() {
     splash_d3d_throttle_present(false);
     aborted = true;
 }
+
+bool splash_closed_early() { return aborted; }
 
 void splash_monitor(double hz, double done, bool measuring) {
     if (!started || finished) return;
