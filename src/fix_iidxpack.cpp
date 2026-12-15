@@ -35,7 +35,12 @@ int __fastcall pack_hook(void *self, int *out_x, int *out_y, int w, int h) {
     int gx = 0, gy = 0, gr = 1;
     {
         std::lock_guard<std::mutex> g(lock);
-        gr = packers[self].pack(tex_w, tex_h, items, count, w, h, gx, gy);
+        static thread_local void *last_self = nullptr;
+        static thread_local AtlasPacker *last_packer = nullptr;
+        AtlasPacker *pk = (self == last_self && last_packer) ? last_packer : &packers[self];
+        last_self = self;
+        last_packer = pk;
+        gr = pk->pack(tex_w, tex_h, items, count, w, h, gx, gy);
     }
     calls++;
     if (verify) {

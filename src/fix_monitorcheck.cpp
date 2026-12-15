@@ -188,6 +188,15 @@ struct Vblanks {
 
 Vblanks vblanks;
 volatile LONG monitor_done = 0;
+std::atomic<bool> vblanks_started{false};
+
+std::wstring primary_monitor_name() {
+    HMONITOR mon = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return L"";
+    return mi.szDevice;
+}
 
 void note_device(IDirect3DDevice9 *dev) {
     if (!dev) return;
@@ -348,6 +357,7 @@ DWORD WINAPI time_vblanks(void *) {
 }
 
 Display judged;
+SRWLOCK sync_lock = SRWLOCK_INIT;
 PresentSync present_sync;
 VBlankPacer pacer;
 uint64_t last_present_seq = 0;
@@ -383,9 +393,11 @@ void on_present(IDirect3DDevice9 *dev, IDirect3DSwapChain9 *chain, double enter_
         note_device(dev);
     }
     if (FAILED(hr) || hr == S_PRESENT_OCCLUDED) {
+        AcquireSRWLockExclusive(&sync_lock);
         present_sync.reset();
         last_present_synced = false;
         last_present_kind = 0;
+        ReleaseSRWLockExclusive(&sync_lock);
         return;
     }
     double target_hz = (config_of && average_setting) ? double(average_setting(config_of())) : 0.0;
@@ -409,7 +421,9 @@ void on_present(IDirect3DDevice9 *dev, IDirect3DSwapChain9 *chain, double enter_
                 chain_ex->Release();
             }
         }
+        AcquireSRWLockExclusive(&sync_lock);
         hw_synced = present_sync.feed(enter_s, exit_s, ps_sample, vb_hz);
+        ReleaseSRWLockExclusive(&sync_lock);
     }
     bool pace = matches && game_limits();
     bool was_active = pacer.active();
@@ -440,10 +454,12 @@ void on_present(IDirect3DDevice9 *dev, IDirect3DSwapChain9 *chain, double enter_
     } else if (pacer.active() && pace) {
         pacer_synced = pacer.note_paced(vb_seq);
     }
+    AcquireSRWLockExclusive(&sync_lock);
     last_present_seq++;
     last_present_exit = exit_s;
     last_present_synced = hw_synced || pacer_synced;
     last_present_kind = pacer_synced ? 2 : (hw_synced ? 1 : 0);
+    ReleaseSRWLockExclusive(&sync_lock);
 }
 
 bool vblank_reading(double &hz, double &origin, double &span, double &hz_err, int &missed) {
@@ -486,12 +502,15 @@ static int display_recheck = 0;
 
 uint64_t __fastcall scene(uint8_t *self, uint64_t a, uint64_t b, uint64_t c) {
     if (self != judged_scene) {
+        splash_d3d_set_observing(true);
         judged_scene = self;
         delete judge;
         if (device_slot && *device_slot) note_device(static_cast<IDirect3DDevice9 *>(*device_slot));
         judged = display_of_game();
         judge = new RefreshJudge(accepted(judged.signal) ? judged.signal : 0.0);
+        AcquireSRWLockExclusive(&sync_lock);
         frames.clear();
+        ReleaseSRWLockExclusive(&sync_lock);
         scene_started_at = now_seconds();
         verify_logged = false;
         display_recheck = 30;
@@ -509,7 +528,9 @@ uint64_t __fastcall scene(uint8_t *self, uint64_t a, uint64_t b, uint64_t c) {
             judged = now;
             delete judge;
             judge = new RefreshJudge(accepted(judged.signal) ? judged.signal : 0.0);
+            AcquireSRWLockExclusive(&sync_lock);
             frames.clear();
+            ReleaseSRWLockExclusive(&sync_lock);
             fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: display signal updated to %.6f Hz", judged.signal);
         }
     }
@@ -530,10 +551,18 @@ uint64_t __fastcall scene(uint8_t *self, uint64_t a, uint64_t b, uint64_t c) {
     int missed = 0;
     bool open = early_commit_open(rounds_logged, rounds_allowed(), *frame, end);
     bool vb_ok = open && vblank_reading(hz, origin, span, hz_err, missed) && accepted(hz);
-    bool fast_lock = vb_ok && frames.locked_sync(hz, origin, frame_hz, frame_span, &restarted);
-    bool slow_lock = !fast_lock && vb_ok && frames.locked(hz, frame_hz, frame_span, &restarted);
+    bool fast_lock = false;
+    bool slow_lock = false;
+    int present_kind = 0;
+    if (vb_ok) {
+        AcquireSRWLockShared(&sync_lock);
+        fast_lock = frames.locked_sync(hz, origin, frame_hz, frame_span, &restarted);
+        slow_lock = !fast_lock && frames.locked(hz, frame_hz, frame_span, &restarted);
+        present_kind = last_present_kind;
+        ReleaseSRWLockShared(&sync_lock);
+    }
     bool ready = fast_lock || slow_lock;
-    const char *lock_path = fast_lock ? (last_present_kind == 2 ? "paced" : "hardware") : "frames";
+    const char *lock_path = fast_lock ? (present_kind == 2 ? "paced" : "hardware") : "frames";
     auto validate_display = [](void *) -> bool {
         Display now = display_of_game();
         auto dev = device_slot ? static_cast<IDirect3DDevice9 *>(*device_slot) : nullptr;
@@ -550,7 +579,10 @@ uint64_t __fastcall scene(uint8_t *self, uint64_t a, uint64_t b, uint64_t c) {
         double pre_measured = deciding ? *reinterpret_cast<double *>(self + off_sample) : 0.0;
         if (deciding && !verify && rounds_logged + 1 < rounds_allowed() && accepted(pre_measured)) {
             double r_hz = 0, r_span = 0;
-            if (frames.steady_round(pre_measured, r_hz, r_span)) {
+            AcquireSRWLockShared(&sync_lock);
+            bool steady = frames.steady_round(pre_measured, r_hz, r_span);
+            ReleaseSRWLockShared(&sync_lock);
+            if (steady) {
                 widen_window();
                 fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: round %d steady (%.6f Hz over %.1f s), settling early", int(rounds_logged) + 1, r_hz, r_span);
             }
@@ -560,20 +592,29 @@ uint64_t __fastcall scene(uint8_t *self, uint64_t a, uint64_t b, uint64_t c) {
         if (deciding && InterlockedIncrement(&rounds_logged) <= 4) {
             if (!verify && !retry) {
                 InterlockedExchange(&monitor_done, 1);
-                if (!vblanks.keep_alive) InterlockedExchange(&vblanks.stop, 1);
+                if (!vblanks.keep_alive) {
+                    InterlockedExchange(&vblanks.stop, 1);
+                    splash_d3d_set_observing(false);
+                }
             }
             double post_measured = *reinterpret_cast<double *>(self + off_sample);
             double measured = (pre_measured > 1.0 && pre_measured < 1000.0) ? pre_measured : post_measured;
             bool valid = vblank_reading(hz, origin, span, hz_err, missed);
             if (valid) {
+                AcquireSRWLockShared(&sync_lock);
                 bool lock = frames.locked(hz, frame_hz, frame_span);
+                ReleaseSRWLockShared(&sync_lock);
                 fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: game measured %.9g Hz (drawing at %.4f fps); vblanks over %.1f s say %.6f +/- %.6f Hz (%+.1f ppm, %d missed); game frames over %.1f s say %.6f Hz%s",
                        measured, judge->measured(), span, hz, hz_err, (measured / hz - 1) * 1e6, missed, frame_span, frame_hz, lock ? ", one per refresh" : "");
             } else {
                 fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: game measured %.9g Hz (drawing at %.4f fps); no vblank timing was available", measured, judge->measured());
             }
         }
-        if (deciding) frames.clear();
+        if (deciding) {
+            AcquireSRWLockExclusive(&sync_lock);
+            frames.clear();
+            ReleaseSRWLockExclusive(&sync_lock);
+        }
         return r;
     }
     prepare_commit(*frame, end, *reinterpret_cast<int32_t *>(self + off_counted));
@@ -583,7 +624,10 @@ uint64_t __fastcall scene(uint8_t *self, uint64_t a, uint64_t b, uint64_t c) {
     uint64_t r = orig_scene(self, a, b, c);
     forcing = false;
     InterlockedExchange(&monitor_done, 1);
-    if (!vblanks.keep_alive) InterlockedExchange(&vblanks.stop, 1);
+    if (!vblanks.keep_alive) {
+        InterlockedExchange(&vblanks.stop, 1);
+        splash_d3d_set_observing(false);
+    }
     char why[64] = "";
     if (restarted >= 0) std::snprintf(why, sizeof(why), ", restarted %.2f s in,", restarted);
     fb_log(SPICE_SDK_LOG_LEVEL_INFO, "monitor check: committed in %.2f s (%s); game frames over %.2f s%s say %.6f Hz; vblanks over %.1f s say %.6f +/- %.6f Hz (%d missed); game stored %.9g Hz",
@@ -593,9 +637,11 @@ uint64_t __fastcall scene(uint8_t *self, uint64_t a, uint64_t b, uint64_t c) {
 
 void __fastcall tick(void *timer) {
     double t = now_seconds();
+    AcquireSRWLockExclusive(&sync_lock);
     bool synced = (last_present_seq == seen_present_seq + 1) && last_present_synced && t >= last_present_exit && (t - last_present_exit) <= 0.005;
     seen_present_seq = last_present_seq;
     frames.feed_sync(t, synced);
+    ReleaseSRWLockExclusive(&sync_lock);
     note_monitor();
     orig_tick(timer);
 }
@@ -646,7 +692,7 @@ bool apply_rate(const Module &game) {
     Pattern warm;
     parse_pattern("81 BF ?? ?? 00 00 ?? ?? 00 00 0F 8C", warm);
     auto w = find_all(fn, std::min<size_t>(len, 0x100), warm);
-    if (w.size() != 1 || std::memcmp(w[0] + 2, &off_frame, 4) != 0) return hook(what, nullptr, nullptr, nullptr);
+    if (w.size() != 1 || w[0] + 22 > fn + len || std::memcmp(w[0] + 2, &off_frame, 4) != 0) return hook(what, nullptr, nullptr, nullptr);
     std::memcpy(&averaging_from, w[0] + 6, 4);
     if (averaging_from < 60 || averaging_from > 100000 || w[0][16] != 0xFF || w[0][17] != 0x87) return hook(what, nullptr, nullptr, nullptr);
     std::memcpy(&off_counted, w[0] + 18, 4);
@@ -670,7 +716,7 @@ bool apply_rate(const Module &game) {
         return hook(what, nullptr, nullptr, nullptr);
     std::memcpy(&rel, s[0] + 9, 4);
     const uint8_t *sampler = s[0] + 13 + rel;
-    if (!in_text(game, sampler, 16) || s[0][-5] != 0xE8) return hook(what, nullptr, nullptr, nullptr);
+    if (!in_text(game, sampler, 16) || s[0] < fn + 5 || s[0][-5] != 0xE8) return hook(what, nullptr, nullptr, nullptr);
     auto stamp = find_stamp(game, rel32_target(s[0] - 5, 1, 5), sampler);
     device_slot = find_device_slot(game);
     if (!stamp || !device_slot) return hook(what, nullptr, nullptr, nullptr);
@@ -683,12 +729,37 @@ bool apply_rate(const Module &game) {
     PresentObserver obs{};
     obs.on_device = on_device_created;
     obs.on_present = on_present;
+    splash_d3d_set_observing(false);
     splash_d3d_set_observer(obs);
-    HANDLE thread = CreateThread(nullptr, 0, time_vblanks, nullptr, 0, nullptr);
-    if (thread) CloseHandle(thread);
+    if (!vblanks_started.exchange(true)) {
+        HANDLE thread = CreateThread(nullptr, 0, time_vblanks, nullptr, 0, nullptr);
+        if (thread) CloseHandle(thread);
+    }
     return true;
 }
 
+}
+
+void monitor_vblanks_early() {
+    if (vblanks_started.exchange(true)) return;
+    std::wstring prim = primary_monitor_name();
+    if (!prim.empty()) {
+        AcquireSRWLockExclusive(&monitor_lock);
+        if (game_monitor.empty()) game_monitor = prim;
+        ReleaseSRWLockExclusive(&monitor_lock);
+    }
+    HANDLE thread = CreateThread(nullptr, 0, time_vblanks, nullptr, 0, nullptr);
+    if (thread) CloseHandle(thread);
+}
+
+void monitor_reset_sync() {
+    AcquireSRWLockExclusive(&sync_lock);
+    present_sync.reset();
+    frames.clear();
+    last_present_synced = false;
+    last_present_kind = 0;
+    ReleaseSRWLockExclusive(&sync_lock);
+    splash_d3d_set_observing(true);
 }
 
 void **find_device_slot(const Module &game) {

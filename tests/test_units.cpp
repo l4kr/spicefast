@@ -16,6 +16,8 @@
 #include "../src/atlas_pack.h"
 #include "../src/boot_files.h"
 #include "../src/boot_timing.h"
+#include "../src/flat_cache.h"
+#include "../src/read_ahead.h"
 #include "../src/cache_prune.h"
 #include "../src/chart_cache.h"
 #include "../src/eventlog_cache.h"
@@ -247,6 +249,9 @@ static void test_boot_timing() {
     write_text(timeline, "warm screen 6.7\nwarm end 15.9\ncold end 2000\nnonsense\n");
     BootTiming partial = read_boot_timing(timeline, file);
     check(partial.warm.at[int(BootStep::screen)] > 6.6 && partial.warm.at[int(BootStep::check)] < 0 && !partial.cold.known(), "a damaged timeline keeps what is plausible");
+    write_text(timeline, "warm screen 0.9\nwarm check 1.7\nwarm end 2.2\n");
+    BootTiming fast = read_boot_timing(timeline, file);
+    check(fast.warm.known() && std::abs(fast.expected() - 2.2) < 1e-6, "sub-three-second boot times are kept");
     DeleteFileW(file.c_str());
     DeleteFileW(timeline.c_str());
 }
@@ -2279,7 +2284,68 @@ static void test_std_relay() {
     SetStdHandle(STD_ERROR_HANDLE, err_before);
 }
 
+static void test_flat_cache() {
+    std::vector<std::string> keys;
+    for (int i = 0; i < 260; i++) keys.push_back("key_" + std::to_string(i));
+    FlatIndex ix;
+    ix.reset(4);
+    for (uint32_t i = 0; i < keys.size(); i++) {
+        uint64_t h = (i < 4) ? 0x123456789ABCDEF0ull : fast_hash64(keys[i].data(), keys[i].size());
+        check(h != 0, "fast_hash64 never returns zero");
+        bool inserted = ix.put(h, i, [&](uint32_t off) { return keys[off] == keys[i]; });
+        check(inserted, "new key is inserted into flat index");
+    }
+    check(ix.count == keys.size(), "flat index tracks exact count across resizes");
+    for (uint32_t i = 0; i < keys.size(); i++) {
+        uint32_t found = 9999;
+        uint64_t h = (i < 4) ? 0x123456789ABCDEF0ull : fast_hash64(keys[i].data(), keys[i].size());
+        check(ix.find(h, found, [&](uint32_t off) { return keys[off] == keys[i]; }) && found == i, "flat index finds every inserted key after multiple resizes and hash collisions");
+    }
+    uint32_t new_off = 999;
+    uint64_t bh = 0x123456789ABCDEF0ull;
+    check(!ix.put(bh, new_off, [&](uint32_t off) { return off < keys.size() && keys[off] == keys[1]; }), "updating an existing key returns false");
+    uint32_t updated = 0;
+    check(ix.find(bh, updated, [&](uint32_t off) { return off == new_off; }) && updated == new_off, "updating an existing key stores the new offset");
+    uint32_t stale = 0;
+    check(!ix.find(bh, stale, [&](uint32_t off) { return off == 1; }), "updating an existing key removes the old offset");
+    uint32_t missing = 0;
+    check(!ix.find(fast_hash64("omega", 5), missing, [&](uint32_t) { return true; }), "missing key is not found");
+}
+
+static void test_read_ahead() {
+    std::wstring root = L"D:\\Games\\Test";
+    check(relative_game_path(root, L"D:\\Games\\Test\\data\\a.ifs") == L"data\\a.ifs", "relative path strips the game root");
+    check(relative_game_path(root, L"C:\\Windows\\System32\\a.dll").empty(), "paths outside the game root are ignored");
+    check(relative_game_path(root, L"D:\\Games\\Test\\..\\other\\a.ifs").empty(), "parent traversals are rejected");
+    ReadLog log(root, 256 * 1024, 2 * 1024 * 1024);
+    void *h1 = reinterpret_cast<void *>(0x101);
+    void *h2 = reinterpret_cast<void *>(0x102);
+    void *h3 = reinterpret_cast<void *>(0x103);
+    log.on_open(h1, L"D:\\Games\\Test\\data\\small.bin");
+    log.on_read(h1, 64 * 1024);
+    log.on_close(h1);
+    log.on_open(h2, L"D:\\Games\\Test\\data\\big.ifs");
+    log.on_read(h2, 1024 * 1024);
+    log.on_read(h2, 512 * 1024);
+    log.on_close(h2);
+    log.on_open(h3, L"D:\\Games\\Test\\data\\over.ifs");
+    log.on_read(h3, 1024 * 1024);
+    log.on_close(h3);
+    log.finish();
+    log.on_open(h1, L"D:\\Games\\Test\\data\\after.ifs");
+    log.on_read(h1, 1024 * 1024);
+    auto out = log.entries();
+    check(out.size() == 1 && out[0].rel_path == L"data\\big.ifs" && out[0].bytes == 1536 * 1024, "read log keeps files over the floor and within budget");
+    std::string text = format_read_ahead(out);
+    auto parsed = parse_read_ahead(text + "999999 ..\\escape.ifs\n1000 data\\tiny.ifs\n-500000 data\\neg.ifs\n", root, 256 * 1024, 2 * 1024 * 1024);
+    check(parsed.size() == 1 && parsed[0].rel_path == L"data\\big.ifs" && parsed[0].bytes == 1536 * 1024, "read ahead round-trips safely and rejects escapes, negatives, and tiny files");
+    auto over_budget = parse_read_ahead("1500000 data\\a.ifs\n1500000 data\\b.ifs\n", root, 256 * 1024, 2 * 1024 * 1024);
+    check(over_budget.size() == 1 && over_budget[0].rel_path == L"data\\a.ifs", "read ahead enforces total budget while parsing");
+}
+
 int main() {
+    test_flat_cache();
+    test_read_ahead();
     test_xrpc_cache();
     test_eventlog();
     test_spice_event_log();

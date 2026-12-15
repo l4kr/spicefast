@@ -1,7 +1,6 @@
 #include "game_id.h"
 
-#include <shlobj.h>
-
+#include <atomic>
 #include <cwchar>
 
 namespace {
@@ -17,13 +16,23 @@ const Known known[] = {
     {GameKind::Iidx, L"bm2dx.dll", L"LDJ"},
 };
 
-GameKind running = GameKind::Unknown;
+std::atomic<GameKind> running{GameKind::Unknown};
 
 const wchar_t *file_part(const wchar_t *path) {
     const wchar_t *name = path;
     for (const wchar_t *c = path; *c; c++)
         if (*c == L'\\' || *c == L'/') name = c + 1;
     return name;
+}
+
+void ensure_dir(const std::wstring &dir) {
+    if (dir.empty()) return;
+    for (size_t i = 0; i < dir.size(); i++) {
+        if ((dir[i] == L'\\' || dir[i] == L'/') && i > 2) {
+            CreateDirectoryW(dir.substr(0, i).c_str(), nullptr);
+        }
+    }
+    CreateDirectoryW(dir.c_str(), nullptr);
 }
 
 }
@@ -61,15 +70,16 @@ GameKind game_in_folder(const std::wstring &dir) {
     return GameKind::Unknown;
 }
 
-void set_current_game(GameKind kind) { running = kind; }
+void set_current_game(GameKind kind) { running.store(kind, std::memory_order_release); }
 
-GameKind current_game() { return running; }
+GameKind current_game() { return running.load(std::memory_order_acquire); }
 
 std::wstring cache_root() {
     wchar_t local[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
-    if (!n || n >= MAX_PATH) return L".\\spicefast-cache\\";
-    return std::wstring(local) + L"\\spicefast\\cache\\";
+    std::wstring dir = (!n || n >= MAX_PATH) ? L".\\spicefast-cache\\" : std::wstring(local) + L"\\spicefast\\cache\\";
+    ensure_dir(dir);
+    return dir;
 }
 
 std::wstring game_cache_dir(GameKind kind) {
@@ -80,7 +90,7 @@ std::wstring game_cache_dir(GameKind kind) {
 }
 
 std::wstring cache_dir() {
-    std::wstring dir = game_cache_dir(running);
-    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    std::wstring dir = game_cache_dir(current_game());
+    ensure_dir(dir);
     return dir;
 }

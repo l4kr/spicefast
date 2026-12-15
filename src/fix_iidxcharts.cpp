@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -59,8 +60,18 @@ FdFn fd_orig;
 CloseChartFn close_orig;
 LseekFn lseek_orig;
 ReadFn read_orig;
+struct OwnHook {
+    const uint8_t *target = nullptr;
+    const void *detour = nullptr;
+};
 bool parallel_ready = false;
 bool batch_tried = false;
+Module game_mod{};
+const uint8_t *chart_target = nullptr;
+size_t chart_target_len = 0;
+OwnHook own_hooks[4]{};
+void **lseek_iat_slot = nullptr;
+void **read_iat_slot = nullptr;
 size_t parallel_done = 0;
 double parallel_ms = 0;
 std::unordered_map<uint64_t, std::vector<uint8_t>> verify_parallel;
@@ -69,6 +80,12 @@ uint64_t build;
 size_t id_offset, stats_size;
 bool verify;
 volatile LONG done;
+std::mutex preload_lock;
+bool preload_started = false;
+HANDLE preload_ready = nullptr;
+std::string preload_bytes;
+std::atomic<bool> cache_loaded{false};
+std::mutex cache_load_lock;
 size_t hits, misses, differ;
 LONGLONG key_ticks, miss_ticks;
 ChangeIndex index;
@@ -146,7 +163,7 @@ bool load_chart_file(const std::wstring &sdir, int id, std::vector<uint8_t> &out
 
     std::swprintf(sub, 48, L"%05d-p0.ifs", id);
     std::wstring p0 = sdir + sub;
-    if (GetFileAttributesW(p0.c_str()) != INVALID_FILE_ATTRIBUTES) return ifs_read_entry(p0, dname, fname, out);
+    if (GetFileAttributesW(p0.c_str()) != INVALID_FILE_ATTRIBUTES && ifs_read_entry(p0, dname, fname, out)) return true;
 
     std::swprintf(sub, 48, L"%05d.ifs", id);
     std::wstring main_ifs = sdir + sub;
@@ -205,7 +222,7 @@ struct Early {
 std::unordered_map<int, Early> early;
 volatile LONG early_ready;
 size_t early_used;
-double early_ms;
+std::atomic<double> early_ms{0.0};
 
 DWORD WINAPI prefetch(void *) {
     LONGLONG t0 = ticks();
@@ -225,8 +242,8 @@ DWORD WINAPI prefetch(void *) {
     if (!idx.change(host)) return 0;
     AvsStat s{};
     for (int tries = 0; !lstat(probe, &s); tries++) {
-        if (tries >= 250) return 0;
-        Sleep(20);
+        if (tries >= 1000) return 0;
+        Sleep(5);
     }
     std::unordered_map<int, Early> found;
     found.reserve(ids.size());
@@ -237,7 +254,7 @@ DWORD WINAPI prefetch(void *) {
         found.emplace(id, e);
     }
     early = std::move(found);
-    early_ms = ms(ticks() - t0);
+    early_ms.store(ms(ticks() - t0), std::memory_order_release);
     InterlockedExchange(&early_ready, 1);
     return 0;
 }
@@ -270,9 +287,55 @@ bool key_for(const uint8_t *song, bool flag, uint64_t &key) {
     return true;
 }
 
+const void *own_detour_for(const uint8_t *p) {
+    for (const auto &h : own_hooks)
+        if (h.target && h.target == p) return h.detour;
+    return nullptr;
+}
+
+bool external_chart_hook(const Module &game, const uint8_t *target, size_t len, bool verify_ours) {
+    if (GetModuleHandleW(L"2dxtra.dll") != nullptr) return true;
+    auto hooked = [&](const uint8_t *fn) {
+        return fn && has_external_hook(fn, game.text, game.text_size, game.rdata, game.rdata_size);
+    };
+    if (hooked(target)) return true;
+    if (verify_ours) {
+        for (const auto &h : own_hooks)
+            if (h.target && !hook_targets(h.target, h.detour)) return true;
+        if (lseek_iat_slot && *lseek_iat_slot != reinterpret_cast<void *>(&lseek_hook)) return true;
+        if (read_iat_slot && *read_iat_slot != reinterpret_cast<void *>(&read_hook)) return true;
+    }
+    const uint8_t *helpers[] = {
+        reinterpret_cast<const uint8_t *>(get_table_fn),
+        reinterpret_cast<const uint8_t *>(get_song_fn),
+        reinterpret_cast<const uint8_t *>(get_mgr_fn),
+        reinterpret_cast<const uint8_t *>(is_skipped_fn),
+    };
+    for (const uint8_t *h : helpers)
+        if (hooked(h)) return true;
+    if (!target || len < 5) return false;
+    for (size_t i = 0; i + 5 <= len; i++) {
+        if (target[i] != 0xE8) continue;
+        const uint8_t *dst = rel32_target(target + i, 1, 5);
+        if (!in_text(game, dst, 16) || !is_entry(dst)) continue;
+        if (verify_ours) {
+            if (const void *detour = own_detour_for(dst)) {
+                if (!hook_targets(dst, detour)) return true;
+                continue;
+            }
+        }
+        if (hooked(dst)) return true;
+    }
+    return false;
+}
+
 void run_parallel_batch(bool flag) {
     batch_tried = true;
     if (!parallel_ready) return;
+    if (external_chart_hook(game_mod, chart_target, chart_target_len, true)) {
+        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "chart stats: parallel scan skipped because another plugin hooked the chart loader");
+        return;
+    }
     std::wstring sdir = sound_dir();
     if (sdir.empty()) return;
     void *tbl = get_table_fn();
@@ -301,6 +364,10 @@ void run_parallel_batch(bool flag) {
         jobs.push_back({s, id, k});
     }
     if (jobs.size() < 16) return;
+    if (external_chart_hook(game_mod, chart_target, chart_target_len, true)) {
+        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "chart stats: parallel scan skipped because another plugin hooked the chart loader");
+        return;
+    }
 
     splash_caching("chart stats");
     LONGLONG t0 = ticks();
@@ -350,8 +417,34 @@ void run_parallel_batch(bool flag) {
     parallel_ms = ms(ticks() - t0);
 }
 
+std::string read_all(const std::wstring &path);
+
+void ensure_cache_loaded() {
+    if (cache_loaded.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> g(cache_load_lock);
+    if (cache_loaded.load(std::memory_order_relaxed)) return;
+    HANDLE ev = nullptr;
+    {
+        std::lock_guard<std::mutex> pg(preload_lock);
+        preload_started = true;
+        ev = preload_ready;
+    }
+    if (ev) WaitForSingleObject(ev, INFINITE);
+    std::string raw;
+    if (!preload_bytes.empty()) {
+        raw.swap(preload_bytes);
+    } else {
+        raw = read_all(cache_path());
+    }
+    cache = std::make_unique<ChartCache>(stats_size);
+    size_t loaded = cache->load(raw, build);
+    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "chart stats: %zu songs in the cache%s", loaded, parallel_ready ? " (parallel scan ready)" : "");
+    cache_loaded.store(true, std::memory_order_release);
+}
+
 bool charts(void *ctx, const uint8_t *song, uint8_t *stats, bool flag) {
     if (done || !song) return original(ctx, song, stats, flag);
+    ensure_cache_loaded();
     LONGLONG t0 = ticks();
     uint64_t key;
     bool keyed = key_for(song, flag, key);
@@ -470,10 +563,11 @@ bool apply(const Module &game) {
     auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(game.base + reinterpret_cast<const IMAGE_DOS_HEADER *>(game.base)->e_lfanew);
     build = (uint64_t(nt->OptionalHeader.SizeOfImage) << 32) | nt->FileHeader.TimeDateStamp;
     build ^= uint64_t(fused_math()) << 63;
-    cache = std::make_unique<ChartCache>(stats_size);
-    size_t loaded = cache->load(read_all(cache_path()), build);
     verify = GetFileAttributesW((cache_dir() + L"verify").c_str()) != INVALID_FILE_ATTRIBUTES;
     original = reinterpret_cast<ChartsFn>(const_cast<uint8_t *>(target));
+    game_mod = game;
+    chart_target = fn;
+    chart_target_len = len;
     if (!redirect_call(what, call, reinterpret_cast<const void *>(&charts))) return false;
 
     if (at >= game.text) {
@@ -503,28 +597,57 @@ bool apply(const Module &game) {
                 auto t_open = rel32_target(m_open + 7, 1, 5);
                 auto t_fd = rel32_target(m_open + 17, 1, 5);
                 auto t_close = rel32_target(m_close + 4, 1, 5);
-                parallel_ready = hook("chart path", path_fn, reinterpret_cast<void *>(path_hook), reinterpret_cast<void **>(&path_orig)) &&
-                                 hook("chart open", t_open, reinterpret_cast<void *>(open_hook), reinterpret_cast<void **>(&open_orig)) &&
-                                 hook("chart fd", t_fd, reinterpret_cast<void *>(fd_hook), reinterpret_cast<void **>(&fd_orig)) &&
-                                 hook("chart close", t_close, reinterpret_cast<void *>(close_hook), reinterpret_cast<void **>(&close_orig)) &&
-                                 patch_iat(lseek_slot, reinterpret_cast<void *>(lseek_hook), reinterpret_cast<void **>(&lseek_orig)) &&
-                                 patch_iat(read_slot, reinterpret_cast<void *>(read_hook), reinterpret_cast<void **>(&read_orig));
+                if (external_chart_hook(game, fn, len, false)) {
+                    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "chart stats: parallel scan skipped because another plugin hooked the chart loader");
+                } else {
+                    own_hooks[0] = {path_fn, reinterpret_cast<const void *>(path_hook)};
+                    own_hooks[1] = {t_open, reinterpret_cast<const void *>(open_hook)};
+                    own_hooks[2] = {t_fd, reinterpret_cast<const void *>(fd_hook)};
+                    own_hooks[3] = {t_close, reinterpret_cast<const void *>(close_hook)};
+                    lseek_iat_slot = lseek_slot;
+                    read_iat_slot = read_slot;
+                    parallel_ready = hook("chart path", path_fn, reinterpret_cast<void *>(path_hook), reinterpret_cast<void **>(&path_orig)) &&
+                                     hook("chart open", t_open, reinterpret_cast<void *>(open_hook), reinterpret_cast<void **>(&open_orig)) &&
+                                     hook("chart fd", t_fd, reinterpret_cast<void *>(fd_hook), reinterpret_cast<void **>(&fd_orig)) &&
+                                     hook("chart close", t_close, reinterpret_cast<void *>(close_hook), reinterpret_cast<void **>(&close_orig)) &&
+                                     patch_iat(lseek_slot, reinterpret_cast<void *>(lseek_hook), reinterpret_cast<void **>(&lseek_orig)) &&
+                                     patch_iat(read_slot, reinterpret_cast<void *>(read_hook), reinterpret_cast<void **>(&read_orig));
+                }
             }
         }
     }
 
     HANDLE early_thread = CreateThread(nullptr, 0, prefetch, nullptr, 0, nullptr);
     if (early_thread) CloseHandle(early_thread);
-    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "chart stats: %zu songs in the cache%s", loaded, parallel_ready ? " (parallel scan ready)" : "");
     return true;
 }
 
+DWORD WINAPI chart_file_preload(void *param) {
+    HANDLE ev = static_cast<HANDLE>(param);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    preload_bytes = read_all(cache_path());
+    SetEvent(ev);
+    return 0;
+}
+
+}
+
+void charts_preload_start() {
+    std::lock_guard<std::mutex> pg(preload_lock);
+    if (preload_started) return;
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return;
+    preload_ready = ev;
+    preload_started = true;
+    HANDLE t = CreateThread(nullptr, 0, chart_file_preload, ev, 0, nullptr);
+    if (t) CloseHandle(t);
+    else SetEvent(ev);
 }
 
 void charts_finished() {
     if (!cache || InterlockedExchange(&done, 1)) return;
     fb_log(SPICE_SDK_LOG_LEVEL_INFO, "chart stats: %zu songs from the cache, %zu read from the game data in %.0f ms (%zu parallel in %.0f ms, %zu not cacheable), %.0f ms checking files (%zu checked ahead in %.0f ms)%s",
-           hits, misses + unkeyed, ms(miss_ticks), parallel_done, parallel_ms, unkeyed, ms(key_ticks), early_used, early_ms,
+           hits, misses + unkeyed, ms(miss_ticks), parallel_done, parallel_ms, unkeyed, ms(key_ticks), early_used, early_ms.load(std::memory_order_acquire),
            verify ? (differ ? ", verify found DIFFERENCES" : ", verify identical") : "");
     if (verify && differ) fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "chart stats: %zu cached songs differ from the game data", differ);
     if (!cache->dirty()) return;

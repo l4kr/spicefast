@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <timeapi.h>
 
+#include <atomic>
 #include <cstring>
 
 #include "fixes.h"
@@ -13,24 +14,48 @@ using ReadyFn = void(__fastcall *)(void *scene);
 static ReadyFn ready_orig = nullptr;
 static volatile uint8_t *booting = nullptr;
 static uint8_t ready_offset = 0;
+static std::atomic<bool> boot_end_installed{false};
+static std::atomic<bool> timer_active{false};
+static std::atomic<bool> loader_cleanup_done{false};
+
+bool sdvx_boot_end_hooked() { return boot_end_installed.load(std::memory_order_acquire); }
+
+static bool end_loader_boot_once() {
+    if (loader_cleanup_done.exchange(true, std::memory_order_acq_rel)) return false;
+    if (booting) *booting = 0;
+    if (timer_active.exchange(false, std::memory_order_acq_rel)) timeEndPeriod(1);
+    mfcache_boot_finished();
+    return true;
+}
+
+void sdvx_loader_boot_abort() {
+    boot_end_installed.store(false, std::memory_order_release);
+    if (booting) *booting = 0;
+    end_loader_boot_once();
+}
 
 static void __fastcall ready_hook(void *scene) {
     ready_orig(scene);
     if (booting && *booting && *reinterpret_cast<int *>(static_cast<uint8_t *>(scene) + ready_offset) == 4) {
-        *booting = 0;
-        timeEndPeriod(1);
+        if (!end_loader_boot_once()) return;
+        sdvx_pace_stop();
+        splash_finish();
+        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "boot finished, asset loading back to its normal pace");
+        boot_files_finished();
+        read_ahead_finished();
+        fonts_finished();
         sound_boot_finished();
-        mfcache_boot_finished();
+        propcache_boot_finished();
         lz_report();
         adpcm_report();
         lz_prefetch_boot_finished();
         group_preload_boot_finished();
         online_update_finished();
+        waveasync_boot_finished();
         glyph_report();
         glyph_flush();
         outline_flush();
-        splash_finish();
-        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "boot finished, asset loading back to its normal pace");
+        trace_flush();
     }
 }
 
@@ -40,19 +65,25 @@ static uint8_t *stub_for(const uint8_t *call, const uint8_t *code, size_t len, s
     auto stub = mem + 16;
     auto slot = reinterpret_cast<void *const *>(rel32_target(call, 2, 6));
     void *original = *slot;
+    int64_t f_delta = const_cast<const uint8_t *>(booting) - (stub + flag_at + 5);
+    int64_t o_delta = (mem + 8) - (stub + orig_at + 4);
+    if (f_delta < INT32_MIN || f_delta > INT32_MAX || o_delta < INT32_MIN || o_delta > INT32_MAX) return nullptr;
     std::memcpy(mem, &stub, 8);
     std::memcpy(mem + 8, &original, 8);
     std::memcpy(stub, code, len);
-    auto flag_disp = static_cast<int32_t>(const_cast<const uint8_t *>(booting) - (stub + flag_at + 5));
-    auto orig_disp = static_cast<int32_t>((mem + 8) - (stub + orig_at + 4));
+    auto flag_disp = static_cast<int32_t>(f_delta);
+    auto orig_disp = static_cast<int32_t>(o_delta);
     std::memcpy(stub + flag_at, &flag_disp, 4);
     std::memcpy(stub + orig_at, &orig_disp, 4);
+    FlushInstructionCache(GetCurrentProcess(), mem, 24 + len);
     return mem;
 }
 
 static bool point_call(const char *what, const uint8_t *call, const uint8_t *slot) {
     if (!slot) return patch_bytes(what, nullptr, nullptr, 0);
-    auto disp = static_cast<int32_t>(slot - (call + 6));
+    int64_t delta = slot - (call + 6);
+    if (delta < INT32_MIN || delta > INT32_MAX) return patch_bytes(what, nullptr, nullptr, 0);
+    auto disp = static_cast<int32_t>(delta);
     return patch_bytes(what, call + 2, &disp, sizeof(disp));
 }
 
@@ -69,9 +100,9 @@ static bool apply(const Module &game) {
     if (!at || !wait || !ready || at + 9 + static_cast<int8_t>(at[8]) != at + 44) return hook("loader idle wait", nullptr, nullptr, nullptr);
     auto timeout = find_cstring(game, "GraphicUtility Timeout AddLoadBuff. %s");
     if (!timeout || rel32_target(wait + 29, 3, 7) != timeout) return hook("loader idle wait", nullptr, nullptr, nullptr);
-    const uint8_t *begin;
-    size_t len;
-    function_of(ready, begin, len);
+    const uint8_t *begin = nullptr;
+    size_t len = 0;
+    if (!function_of(ready, begin, len)) return hook("loader idle wait", nullptr, nullptr, nullptr);
     auto set = find_all(begin, len, done);
     if (set.size() != 1) return hook("loader idle wait", nullptr, nullptr, nullptr);
     ready_offset = set[0][2];
@@ -103,6 +134,7 @@ static bool apply(const Module &game) {
     if (!flag) return patch_bytes("loader idle wait", nullptr, nullptr, 0);
     *flag = 1;
     booting = flag;
+    boot_end_installed.store(true, std::memory_order_release);
 
     uint8_t loader_code[] = {
         0x80, 0x3D, 0, 0, 0, 0, 0x00,
@@ -123,6 +155,7 @@ static bool apply(const Module &game) {
     auto loader_stub = stub_for(loader_call, loader_code, sizeof(loader_code), 2, 27);
     auto poll_stub = stub_for(poll_call, poll_code, sizeof(poll_code), 2, 16);
     timeBeginPeriod(1);
+    timer_active.store(true, std::memory_order_release);
     bool ok = point_call("loader idle wait", loader_call, loader_stub) && point_call("load poll wait", poll_call, poll_stub);
     for (auto ep : extra_polls) ok = point_call("load pump wait", ep, poll_stub) && ok;
     mfcache_defer_writes();

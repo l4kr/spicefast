@@ -48,6 +48,7 @@ static const std::map<std::string, std::set<uintptr_t>> iidx_want = {
     {"monitor check window", {0x84df47, 0x84df6d, 0x84dfa4}},
     {"monitor check scene", {0x84de10}},
     {"logo screens", {0x84f2b0}},
+    {"logo load", {0x84f310}},
     {"device check pauses", {0x85aa56, 0x85aae5, 0x85abce}},
     {"backup data pause", {0x85a17f}},
     {"outline passes", {0x33267a}},
@@ -59,9 +60,11 @@ static const std::map<std::string, std::set<uintptr_t>> iidx_want = {
     {"monitor check frame times", {0x85ecb0}},
     {"card reader", {0x8f40}},
     {"card reader sync", {0x9320, 0x13240}},
+    {"com2 break sleep", {0xa3841e, 0xa3845e}},
     {"iat libaio.dll", {0x14178, 0x14180}},
-    {"iat bm2dx.dll", {0xb97030, 0xb97048, 0xb970c0, 0xb970d8, 0xb97128, 0xb97258, 0xb97370, 0xb97830, 0xb97838, 0xb97840, 0xb97848, 0xb97850, 0xb97858, 0xb97860}},
-    {"iat avs2-core.dll", {0xaa218, 0xaa338}},
+    {"iat bm2dx.dll", {0xb97008, 0xb97020, 0xb97030, 0xb97048, 0xb97050, 0xb970c0, 0xb970d8, 0xb97128, 0xb97258, 0xb97370, 0xb97398, 0xb97540, 0xb97558, 0xb975f8, 0xb97830, 0xb97838, 0xb97840, 0xb97848, 0xb97850, 0xb97858, 0xb97860, 0xb978f8}},
+    {"iat avs2-core.dll", {0xaa210, 0xaa218, 0xaa220, 0xaa338}},
+    {"iidx boot frame cap", {0x8923e0}},
     {"lz create", {0x64750}},
     {"lz operate", {0x648c0}},
     {"lz finish", {0x64900}},
@@ -146,13 +149,17 @@ int main(int argc, char **argv) {
 
     std::map<std::string, std::set<uintptr_t>> got;
     for (auto &p : g_planned) {
-        const wchar_t *mod = p.first.rfind("card reader", 0) == 0 ? L"libaio-iob.dll" : p.first == "iat" ? L"libaio.dll" : L"soundvoltex.dll";
-        got[p.first].insert(rva(p.second, mod));
-        std::printf("%-18s %llx\n", p.first.c_str(), (unsigned long long)rva(p.second, mod));
+        uintptr_t r = 0;
+        std::string mod = module_of(p.second, r);
+        std::string name = p.first == "iat" ? "iat " + mod : p.first;
+        got[name].insert(r);
+        std::printf("%-26s %-16s %llx\n", name.c_str(), mod.c_str(), (unsigned long long)r);
     }
 
     const std::map<std::string, std::set<uintptr_t>> want = {
         {"camera", {0x656F70}},
+        {"akaname font preload", {0x30ACD9}},
+        {"appeal card font preload", {0x1C8DBB, 0x5CE1E8}},
         {"card reader", {0x9010}},
         {"card reader sync", {0x93F0, 0x133D0}},
         {"boot scene frame waits", {0x4DDAA3, 0x4DDC0B}},
@@ -165,6 +172,8 @@ int main(int argc, char **argv) {
         {"backup prompt", {0x6020DD}},
         {"wave read timing", {0x673A50}},
         {"wave table timing", {0x53E720}},
+        {"wave sv7 update", {0x545F10}},
+        {"wave clear skip", {0x545F49}},
         {"online update", {0x519510}},
         {"warning screen", {0x5A2647}},
         {"loader idle wait", {0x65AFA0}},
@@ -178,13 +187,16 @@ int main(int argc, char **argv) {
         {"outline glyphs", {0x60F4C0}},
         {"background wave data", {0x543150}},
         {"wave atexit", {0x7C4C10}},
+        {"sdvx boot frame cap", {0x5B5000}},
     };
     for (auto &w : want) {
         char msg[128];
         std::snprintf(msg, sizeof(msg), "%s lands on the expected instruction(s)", w.first.c_str());
         check(got[w.first] == w.second, msg);
     }
-    check(got["iat"].size() == 15, "all fifteen import slots found");
+    check(got["iat libaio.dll"] == std::set<uintptr_t>({0x14190, 0x14198}), "libaio import slots found");
+    check(got["iat avs2-core.dll"] == std::set<uintptr_t>({0xaf2b0, 0xaf2c0, 0xaf2e8}), "avs2-core import slots found");
+    check(got["iat soundvoltex.dll"] == std::set<uintptr_t>({0x89d008, 0x89d010, 0x89d030, 0x89d038, 0x89d058, 0x89d0a0, 0x89d120, 0x89d3d0, 0x89d5e0, 0x89d5e8, 0x89d5f8, 0x89d728, 0x89d738, 0x89d740, 0x89d748, 0x89d750, 0x89d758, 0x89d760, 0x89d768, 0x89d878, 0x89e188}), "all soundvoltex import slots found");
     {
         Module avs = load_module(L"avs2-core.dll");
         void **slot = nullptr;

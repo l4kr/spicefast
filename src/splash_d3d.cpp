@@ -42,6 +42,7 @@ static std::mutex gate;
 static std::mutex observer_gate;
 static PresentObserver observer{};
 static std::atomic<void (*)(IDirect3DDevice9 *, IDirect3DSwapChain9 *, double, double, HRESULT)> observer_present{nullptr};
+static std::atomic<bool> observer_active{false};
 static std::atomic<IDirect3DDevice9 *> main_device{nullptr};
 static std::atomic<IDirect3DSwapChain9 *> main_chain{nullptr};
 static std::atomic<IDirect3DDevice9Ex *> device{nullptr};
@@ -53,7 +54,9 @@ static double progress = 0;
 static std::wstring status;
 static uint8_t alpha = 255;
 static std::atomic<LONGLONG> last_game{0}, last_show{0};
-static std::atomic<int> self_count{0}, covered{0};
+static std::atomic<int> self_count{0}, covered{0}, throttled_skips{0};
+static std::atomic<bool> throttle_present{false};
+static std::atomic<LONGLONG> last_throttled_present[2]{{0}, {0}};
 static LONGLONG last_frame = 0, mid_frame_since = 0, bar_changed = 0;
 static double longest_gap = 0, longest_mid_frame = 0, longest_still = 0;
 static thread_local bool ours = false;
@@ -314,38 +317,68 @@ static void after_present(HRESULT hr) {
     presented_locked(hr);
 }
 
+static bool should_throttle_present(bool observe, int head_idx, DWORD flags) {
+    if (!throttle_present.load(std::memory_order_acquire) || observe || flags != 0 || !active || release_pending) return false;
+    int slot = (head_idx == 1) ? 1 : 0;
+    LONGLONG prev = last_throttled_present[slot].load(std::memory_order_relaxed);
+    if (!prev) return false;
+    if (since(prev) >= 0.05) return false;
+    std::lock_guard<std::mutex> g(gate);
+    if (!active || release_pending || heads.empty()) return false;
+    if (head_idx >= 0) {
+        if (head_idx >= int(heads.size()) || !heads[head_idx].reached) return false;
+    } else {
+        for (const auto &h : heads)
+            if (!h.reached) return false;
+    }
+    last_game = ticks();
+    throttled_skips++;
+    return true;
+}
+
 static HRESULT STDMETHODCALLTYPE present_hook(IDirect3DDevice9 *self, const RECT *src, const RECT *dst, HWND wnd, const RGNDATA *dirty) {
-    if (ours || !device.load()) {
+    IDirect3DDevice9Ex *cur = device.load(std::memory_order_acquire);
+    if (ours || !cur || self != static_cast<IDirect3DDevice9 *>(cur)) {
         if (!ours) record(self, nullptr);
         return present_orig(self, src, dst, wnd, dirty);
     }
+    if (should_throttle_present(false, -1, 0)) return D3D_OK;
     before_present(self, nullptr);
     record(self, nullptr);
     ours = true;
     HRESULT hr = present_orig(self, src, dst, wnd, dirty);
     ours = false;
+    LONGLONG now_t = ticks();
+    last_throttled_present[0].store(now_t, std::memory_order_relaxed);
+    last_throttled_present[1].store(now_t, std::memory_order_relaxed);
     after_present(hr);
     return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE present_ex_hook(IDirect3DDevice9Ex *self, const RECT *src, const RECT *dst, HWND wnd, const RGNDATA *dirty, DWORD flags) {
-    if (ours || !device.load()) {
+    IDirect3DDevice9Ex *cur = device.load(std::memory_order_acquire);
+    if (ours || !cur || self != cur) {
         if (!ours) record(self, nullptr);
         return present_ex_orig(self, src, dst, wnd, dirty, flags);
     }
+    if (should_throttle_present(false, -1, flags)) return D3D_OK;
     before_present(self, nullptr);
     record(self, nullptr);
     ours = true;
     HRESULT hr = present_ex_orig(self, src, dst, wnd, dirty, flags);
     ours = false;
+    LONGLONG now_t = ticks();
+    last_throttled_present[0].store(now_t, std::memory_order_relaxed);
+    last_throttled_present[1].store(now_t, std::memory_order_relaxed);
     after_present(hr);
     return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE chain_present_hook(IDirect3DSwapChain9 *self, const RECT *src, const RECT *dst, HWND wnd, const RGNDATA *dirty, DWORD flags) {
-    auto obs_fn = !ours ? observer_present.load(std::memory_order_acquire) : nullptr;
+    auto obs_fn = (!ours && observer_active.load(std::memory_order_acquire)) ? observer_present.load(std::memory_order_acquire) : nullptr;
     bool observe = obs_fn != nullptr && self == main_chain.load(std::memory_order_acquire);
-    if (ours || !device.load()) {
+    IDirect3DDevice9Ex *cur = device.load(std::memory_order_acquire);
+    if (ours || !cur) {
         IDirect3DDevice9 *dev = nullptr;
         if (recording && !ours && SUCCEEDED(self->GetDevice(&dev)) && dev) {
             record(dev, self);
@@ -357,16 +390,35 @@ static HRESULT STDMETHODCALLTYPE chain_present_hook(IDirect3DSwapChain9 *self, c
         return hr;
     }
     IDirect3DDevice9 *owner = nullptr;
-    if (SUCCEEDED(self->GetDevice(&owner)) && owner) {
-        before_present(owner, self);
-        record(owner, self);
-        owner->Release();
+    bool owned = SUCCEEDED(self->GetDevice(&owner)) && owner && owner == static_cast<IDirect3DDevice9 *>(cur);
+    if (!owned) {
+        if (owner) {
+            if (recording) record(owner, self);
+            owner->Release();
+        }
+        double enter_s = observe ? qpc_seconds() : 0.0;
+        HRESULT hr = chain_present_orig(self, src, dst, wnd, dirty, flags);
+        if (observe) obs_fn(main_device.load(std::memory_order_acquire), self, enter_s, qpc_seconds(), hr);
+        return hr;
     }
+    int head_idx = -1;
+    {
+        std::lock_guard<std::mutex> g(gate);
+        head_idx = chain_head_locked(self);
+    }
+    if (head_idx >= 0 && should_throttle_present(observe, head_idx, flags)) {
+        owner->Release();
+        return D3D_OK;
+    }
+    before_present(owner, self);
+    record(owner, self);
+    owner->Release();
     ours = true;
     double enter_s = observe ? qpc_seconds() : 0.0;
     HRESULT hr = chain_present_orig(self, src, dst, wnd, dirty, flags);
     double exit_s = observe ? qpc_seconds() : 0.0;
     ours = false;
+    if (head_idx == 0 || head_idx == 1) last_throttled_present[head_idx].store(ticks(), std::memory_order_relaxed);
     after_present(hr);
     if (observe) obs_fn(main_device.load(std::memory_order_acquire), self, enter_s, exit_s, hr);
     return hr;
@@ -499,15 +551,20 @@ void splash_d3d_show(double p, uint8_t a, const wchar_t *text) {
 }
 
 void splash_d3d_close() {
+    throttle_present.store(false, std::memory_order_release);
     done = true;
     std::lock_guard<std::mutex> g(gate);
     if (!active) return;
     active = false;
     if (bar_changed) longest_still = std::max(longest_still, since(bar_changed));
-    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "in-game loading screen closed: drawn over %d game frames, %d frames shown while the game drew nothing; longest wait for a new frame %.2f s, longest the game stayed mid-frame %.2f s, longest the bar stood still %.2f s",
-           int(covered), int(self_count), longest_gap, longest_mid_frame, longest_still);
+    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "in-game loading screen closed: drawn over %d game frames (%d throttled), %d frames shown while the game drew nothing; longest wait for a new frame %.2f s, longest the game stayed mid-frame %.2f s, longest the bar stood still %.2f s",
+           int(covered), int(throttled_skips), int(self_count), longest_gap, longest_mid_frame, longest_still);
     if (threaded) release_locked();
     else release_pending = true;
+}
+
+void splash_d3d_throttle_present(bool on) {
+    throttle_present.store(on, std::memory_order_release);
 }
 
 int splash_d3d_self_presents() { return self_count; }
@@ -515,6 +572,10 @@ int splash_d3d_self_presents() { return self_count; }
 bool splash_d3d_covering(int head) {
     std::lock_guard<std::mutex> g(gate);
     return active && head >= 0 && head < int(heads.size()) && heads[head].reached;
+}
+
+void splash_d3d_set_observing(bool on) {
+    observer_active.store(on, std::memory_order_release);
 }
 
 void splash_d3d_set_observer(const PresentObserver &obs) {
@@ -528,9 +589,51 @@ void splash_d3d_set_observer(const PresentObserver &obs) {
     if (obs.on_device && cur) obs.on_device(cur);
 }
 
+static std::atomic<DWORD> warm_tid{0};
+static std::atomic<bool> warm_held{false};
+static HANDLE warm_done = nullptr;
+
+static DWORD WINAPI warm_driver(void *) {
+    warm_tid = GetCurrentThreadId();
+    LONGLONG start = ticks();
+    HMODULE d3d9 = GetModuleHandleW(L"d3d9.dll");
+    if (!d3d9) d3d9 = LoadLibraryW(L"d3d9.dll");
+    if (!d3d9) return 0;
+    splash_d3d_arm();
+    CreateExFn create = create_ex_orig ? create_ex_orig : reinterpret_cast<CreateExFn>(GetProcAddress(d3d9, "Direct3DCreate9Ex"));
+    if (!create) return 0;
+    IDirect3D9Ex *d3d = nullptr;
+    if (FAILED(create(D3D_SDK_VERSION, &d3d)) || !d3d) return 0;
+    HWND wnd = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 1, 1, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    D3DPRESENT_PARAMETERS pp{};
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferWidth = 1;
+    pp.BackBufferHeight = 1;
+    pp.hDeviceWindow = wnd;
+    IDirect3DDevice9Ex *dev = nullptr;
+    if (wnd && WaitForSingleObject(warm_done, 0) != WAIT_OBJECT_0 &&
+        SUCCEEDED(d3d->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, wnd, D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE, &pp, nullptr, &dev)))
+        warm_held = true;
+    if (warm_held) fb_log(SPICE_SDK_LOG_LEVEL_INFO, "graphics driver loaded ahead of the game in %.2fs", since(start));
+    ULONGLONG until = GetTickCount64() + 30000;
+    for (ULONGLONG t = GetTickCount64(); t < until; t = GetTickCount64()) {
+        if (MsgWaitForMultipleObjects(1, &warm_done, FALSE, static_cast<DWORD>(until - t), QS_ALLINPUT) != WAIT_OBJECT_0 + 1) break;
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    }
+    if (dev) dev->Release();
+    d3d->Release();
+    if (wnd) DestroyWindow(wnd);
+    warm_held = false;
+    return 0;
+}
+
 static HRESULT STDMETHODCALLTYPE device_ex_hook(IDirect3D9Ex *self, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags, D3DPRESENT_PARAMETERS *pp,
                                                 D3DDISPLAYMODEEX *modes, IDirect3DDevice9Ex **out) {
+    if (GetCurrentThreadId() == warm_tid) return device_ex_orig(self, adapter, type, focus, flags, pp, modes, out);
     HRESULT hr = device_ex_orig(self, adapter, type, focus, flags, pp, modes, out);
+    if (SUCCEEDED(hr) && warm_done) SetEvent(warm_done);
     if (SUCCEEDED(hr) && out && *out && pp && (GetModuleHandleW(L"soundvoltex.dll") || GetModuleHandleW(L"bm2dx.dll"))) {
         IDirect3DSwapChain9 *chain = nullptr;
         if (SUCCEEDED((*out)->GetSwapChain(0, &chain)) && chain) {
@@ -557,6 +660,14 @@ static HRESULT WINAPI create_ex_hook(UINT version, IDirect3D9Ex **out) {
     if (SUCCEEDED(hr) && out && *out && !hooked.exchange(true))
         patch_slot(&vtable(*out)[20], reinterpret_cast<void *>(device_ex_hook), reinterpret_cast<void **>(&device_ex_orig));
     return hr;
+}
+
+void splash_d3d_warm_driver() {
+    static std::atomic<bool> started{false};
+    if (done || started.exchange(true)) return;
+    warm_done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!warm_done) return;
+    if (HANDLE t = CreateThread(nullptr, 0, warm_driver, nullptr, 0, nullptr)) CloseHandle(t);
 }
 
 void splash_d3d_arm() {

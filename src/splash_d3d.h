@@ -15,7 +15,10 @@ struct PresentObserver {
 };
 
 void splash_d3d_arm();
+void splash_d3d_warm_driver();
+void splash_d3d_throttle_present(bool on);
 void splash_d3d_set_observer(const PresentObserver &observer);
+void splash_d3d_set_observing(bool on);
 bool splash_d3d_attach(IDirect3DDevice9Ex *device, bool multithreaded);
 int splash_d3d_heads(SIZE *sizes, int max);
 bool splash_d3d_covering(int head);

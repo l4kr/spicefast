@@ -36,14 +36,18 @@ Fix fix_iidxpack();
 Fix fix_iidxifs();
 Fix fix_adpcm();
 Fix fix_xrpccache();
+Fix fix_asio();
+Fix fix_readahead();
+Fix fix_iidxpace();
+Fix fix_sdvxpace();
 
 std::vector<Fix> fixes_for(GameKind kind) {
     switch (kind) {
     case GameKind::Vortex:
         return {fix_camera(), fix_serial(), fix_backup(), fix_wave(), fix_online(), fix_warning(),
-                fix_eventlog(), fix_loader(), fix_settle(), fix_sound(), fix_propcache(), fix_cstream(), fix_mfcache(), fix_glyph(), fix_avsmem(), fix_waveasync(), fix_outline(), fix_bootscene(), fix_sleeps(), fix_lzprefetch(), fix_fontasync(), fix_adpcm()};
+                fix_eventlog(), fix_loader(), fix_settle(), fix_sound(), fix_propcache(), fix_cstream(), fix_mfcache(), fix_fontprep(), fix_glyph(), fix_avsmem(), fix_waveasync(), fix_outline(), fix_bootscene(), fix_sleeps(), fix_lzprefetch(), fix_fontasync(), fix_adpcm(), fix_bootfiles(), fix_readahead(), fix_asio(), fix_sdvxpace()};
     case GameKind::Iidx:
-        return {fix_iidxscene(), fix_bootfiles(), fix_monitorcheck(), fix_monitorrate(), fix_iidxlogo(), fix_iidxwaits(), fix_iidxbackup(), fix_iidxcharts(), fix_iidxfonts(), fix_iidxoutline(), fix_iidxpack(), fix_iidxifs(), fix_xrpccache(), fix_serial(), fix_eventlog(), fix_cstream(), fix_fontprep(), fix_glyph(), fix_avsmem(), fix_adpcm()};
+        return {fix_iidxscene(), fix_bootfiles(), fix_readahead(), fix_monitorcheck(), fix_monitorrate(), fix_iidxlogo(), fix_iidxwaits(), fix_iidxbackup(), fix_iidxcharts(), fix_iidxfonts(), fix_iidxoutline(), fix_iidxpack(), fix_iidxifs(), fix_xrpccache(), fix_serial(), fix_eventlog(), fix_cstream(), fix_fontprep(), fix_glyph(), fix_avsmem(), fix_adpcm(), fix_asio(), fix_iidxpace()};
     default:
         return {};
     }

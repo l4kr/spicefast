@@ -13,21 +13,25 @@ const int32_t kAdapt[16] = {
     768, 614, 512, 409, 307, 230, 230, 230,
 };
 
-inline int16_t clamp16(int32_t v) {
-    if (v > 32767) return 32767;
-    if (v < -32768) return -32768;
-    return int16_t(v);
+const int32_t kErr[16] = {
+    0, 1, 2, 3, 4, 5, 6, 7,
+    -8, -7, -6, -5, -4, -3, -2, -1,
+};
+
+inline int32_t clamp16(int32_t v) {
+    if (v > 32767) v = 32767;
+    if (v < -32768) v = -32768;
+    return v;
 }
 
-inline int16_t step_nibble(uint8_t nibble, int32_t c1, int32_t c2, int32_t &delta, int16_t &s1, int16_t &s2) {
-    int32_t err = nibble >= 8 ? int32_t(nibble) - 16 : int32_t(nibble);
-    int32_t pred = int32_t(uint32_t(int32_t(uint32_t(int32_t(s1) * c1) + uint32_t(int32_t(s2) * c2)) >> 8) + uint32_t(err) * uint32_t(delta));
-    int16_t sample = clamp16(pred);
+inline int16_t step_nibble(uint32_t nibble, int32_t c1, int32_t c2, int32_t &delta, int32_t &s1, int32_t &s2) {
+    int32_t pred = int32_t(uint32_t(int32_t(uint32_t(s1 * c1) + uint32_t(s2 * c2)) >> 8) + uint32_t(kErr[nibble]) * uint32_t(delta));
+    int32_t sample = clamp16(pred);
     s2 = s1;
     s1 = sample;
     delta = int32_t(uint32_t(delta) * uint32_t(kAdapt[nibble])) >> 8;
     if (delta < 16) delta = 16;
-    return sample;
+    return int16_t(sample);
 }
 
 }
@@ -106,50 +110,74 @@ bool adpcm_decode(const AdpcmFormat &fmt, const uint8_t *src, uint32_t src_len, 
             if (pred >= ncoef) return false;
             int32_t c1 = fmt.coefs[pred].first;
             int32_t c2 = fmt.coefs[pred].second;
-            int16_t d16, s1, s2;
+            int16_t d16, s1_16, s2_16;
             std::memcpy(&d16, b + 1, 2);
-            std::memcpy(&s1, b + 3, 2);
-            std::memcpy(&s2, b + 5, 2);
-            int32_t delta = d16;
-            out[out_frames++] = s2;
-            out[out_frames++] = s1;
+            std::memcpy(&s1_16, b + 3, 2);
+            std::memcpy(&s2_16, b + 5, 2);
+            int32_t delta = d16, s1 = s1_16, s2 = s2_16;
+            int16_t *op = out + out_frames;
+            op[0] = s2_16;
+            op[1] = s1_16;
+            op += 2;
             uint32_t left = spb - 2;
             const uint8_t *p = b + 7;
+            while (left >= 4) {
+                uint32_t b0 = p[0], b1 = p[1];
+                p += 2;
+                op[0] = step_nibble(b0 >> 4, c1, c2, delta, s1, s2);
+                op[1] = step_nibble(b0 & 0xFu, c1, c2, delta, s1, s2);
+                op[2] = step_nibble(b1 >> 4, c1, c2, delta, s1, s2);
+                op[3] = step_nibble(b1 & 0xFu, c1, c2, delta, s1, s2);
+                op += 4;
+                left -= 4;
+            }
             while (left >= 2) {
-                uint8_t byte = *p++;
-                out[out_frames++] = step_nibble(byte >> 4, c1, c2, delta, s1, s2);
-                out[out_frames++] = step_nibble(byte & 0xF, c1, c2, delta, s1, s2);
+                uint32_t byte = *p++;
+                op[0] = step_nibble(byte >> 4, c1, c2, delta, s1, s2);
+                op[1] = step_nibble(byte & 0xFu, c1, c2, delta, s1, s2);
+                op += 2;
                 left -= 2;
             }
             if (left == 1) {
-                out[out_frames++] = step_nibble((*p) >> 4, c1, c2, delta, s1, s2);
+                op[0] = step_nibble((*p) >> 4, c1, c2, delta, s1, s2);
             }
+            out_frames += spb;
         } else {
             uint8_t p0 = b[0], p1 = b[1];
             if (p0 >= ncoef || p1 >= ncoef) return false;
             int32_t c10 = fmt.coefs[p0].first, c20 = fmt.coefs[p0].second;
             int32_t c11 = fmt.coefs[p1].first, c21 = fmt.coefs[p1].second;
-            int16_t d0, d1, s10, s11, s20, s21;
+            int16_t d0, d1, s10_16, s11_16, s20_16, s21_16;
             std::memcpy(&d0, b + 2, 2);
             std::memcpy(&d1, b + 4, 2);
-            std::memcpy(&s10, b + 6, 2);
-            std::memcpy(&s11, b + 8, 2);
-            std::memcpy(&s20, b + 10, 2);
-            std::memcpy(&s21, b + 12, 2);
+            std::memcpy(&s10_16, b + 6, 2);
+            std::memcpy(&s11_16, b + 8, 2);
+            std::memcpy(&s20_16, b + 10, 2);
+            std::memcpy(&s21_16, b + 12, 2);
             int32_t delta0 = d0, delta1 = d1;
+            int32_t s10 = s10_16, s11 = s11_16, s20 = s20_16, s21 = s21_16;
             int16_t *op = out + size_t(out_frames) * 2;
-            op[0] = s20;
-            op[1] = s21;
-            op[2] = s10;
-            op[3] = s11;
+            op[0] = s20_16;
+            op[1] = s21_16;
+            op[2] = s10_16;
+            op[3] = s11_16;
             op += 4;
             const uint8_t *p = b + 14;
             uint32_t left = spb - 2;
-            while (left--) {
-                uint8_t byte = *p++;
+            while (left >= 2) {
+                uint32_t b0 = p[0], b1 = p[1];
+                p += 2;
+                op[0] = step_nibble(b0 >> 4, c10, c20, delta0, s10, s20);
+                op[1] = step_nibble(b0 & 0xFu, c11, c21, delta1, s11, s21);
+                op[2] = step_nibble(b1 >> 4, c10, c20, delta0, s10, s20);
+                op[3] = step_nibble(b1 & 0xFu, c11, c21, delta1, s11, s21);
+                op += 4;
+                left -= 2;
+            }
+            if (left) {
+                uint32_t byte = *p++;
                 op[0] = step_nibble(byte >> 4, c10, c20, delta0, s10, s20);
-                op[1] = step_nibble(byte & 0xF, c11, c21, delta1, s11, s21);
-                op += 2;
+                op[1] = step_nibble(byte & 0xFu, c11, c21, delta1, s11, s21);
             }
             out_frames += spb;
         }

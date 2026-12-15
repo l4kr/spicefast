@@ -19,12 +19,21 @@ static FontInitFn font_orig;
 static GroupLoadFn group_orig;
 static ThreadCreateFn thread_create;
 static PumpFn pump_main;
+static std::atomic<DWORD> main_tid{0};
+static thread_local int pump_depth = 0;
+
+static void pump_once_guarded() {
+    if (!pump_main || pump_depth > 0) return;
+    DWORD mt = main_tid.load(std::memory_order_acquire);
+    if (!mt || GetCurrentThreadId() != mt) return;
+    pump_depth++;
+    alignas(16) uint8_t state[16] = {};
+    pump_main(state);
+    pump_depth--;
+}
 
 static void wait_pumping(HANDLE event) {
-    while (WaitForSingleObject(event, 1) == WAIT_TIMEOUT) {
-        alignas(16) uint8_t state[16] = {};
-        if (pump_main) pump_main(state);
-    }
+    while (WaitForSingleObject(event, 1) == WAIT_TIMEOUT) pump_once_guarded();
 }
 static HANDLE font_done, preload_done;
 static std::atomic<int> font_state{0}, preload_state{0};
@@ -70,9 +79,11 @@ static bool is_preloaded(int group) {
 
 static uint64_t __fastcall group_hook(int group, uint64_t a, uint64_t b, uint64_t c) {
     if (in_worker) return group_orig(group, a, b, c);
+    if (main_tid.load(std::memory_order_relaxed) == 0) main_tid.store(GetCurrentThreadId(), std::memory_order_release);
     int expected = 0;
     if (group == 0 && font_state.compare_exchange_strong(expected, 1)) {
         sound_prefetch_start();
+        propcache_prefetch_start();
         if (thread_create(font_worker, nullptr, 0x100000, 1) <= 0) {
             font_state = 3;
             SetEvent(font_done);
@@ -89,6 +100,7 @@ static uint64_t __fastcall group_hook(int group, uint64_t a, uint64_t b, uint64_
         if (!known) slow_groups.push_back(group);
     }
     expected = 0;
+    if (group == 0) wave_preload_start();
     if (group == 0 && !preload_groups.empty() && preload_state.compare_exchange_strong(expected, 1)) {
         if (thread_create(preload_worker, nullptr, 0x100000, 1) <= 0) {
             preload_state = 3;
@@ -96,6 +108,11 @@ static uint64_t __fastcall group_hook(int group, uint64_t a, uint64_t b, uint64_
         }
     }
     return r;
+}
+
+void sdvx_pump_main() {
+    if (preload_state.load(std::memory_order_acquire) != 1) return;
+    pump_once_guarded();
 }
 
 void group_preload_boot_finished() {
@@ -142,7 +159,7 @@ static const uint8_t *find_main_pump(const Module &game) {
     Pattern p;
     parse_pattern("0F 57 C0 F3 0F 7F 45 ?? 48 8D 4D ?? E8 ?? ?? ?? ?? 90", p);
     auto at = find_unique(begin, len, p);
-    if (!at) return nullptr;
+    if (!at || at[7] != at[11]) return nullptr;
     auto target = rel32_target(at + 12, 1, 5);
     return in_text(game, target, 16) && is_entry(target) ? target : nullptr;
 }

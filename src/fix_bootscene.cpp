@@ -12,6 +12,7 @@ static std::atomic<bool> error_seen{false};
 
 static void __fastcall error_hook(void *scene) {
     if (!error_seen.exchange(true)) {
+        sdvx_pace_stop();
         splash_abort();
         fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "the game stopped on a startup check error; loading screen closed so the error shows");
     }

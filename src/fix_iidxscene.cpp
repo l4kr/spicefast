@@ -27,6 +27,8 @@ using Create = void *(*)();
 Create originals[count];
 std::string labels[count];
 volatile LONG booted = 0;
+std::atomic<bool> monitor_hooked{false};
+std::atomic<bool> attract_hooked{false};
 
 bool is_attract(const char *name) {
     for (auto a : attract)
@@ -37,6 +39,12 @@ bool is_attract(const char *name) {
 template <size_t I>
 void *created() {
     fb_log(SPICE_SDK_LOG_LEVEL_INFO, "scene %s at %.3fs", traced[I], fb_uptime());
+    if (std::strcmp(traced[I], "MONITOR_CHECK") == 0) {
+        iidx_pace_pause(true);
+        monitor_reset_sync();
+    } else if (std::strcmp(traced[I], "PACKAGE_DOWNLOAD") == 0 || std::strcmp(traced[I], "CONFIGFILE_VERCHECK") == 0 || std::strcmp(traced[I], "LOGO") == 0) {
+        iidx_pace_pause(false);
+    }
     if (is_attract(traced[I]) && InterlockedExchange(&booted, 1) == 0) iidx_boot_finished();
     return originals[I]();
 }
@@ -77,8 +85,9 @@ void checks_hook(void *self, void *a, void *b, void *c) {
         for (size_t i = 0; i < status_count; i++) {
             if (status[i] != 3) continue;
             if (!check_failed.exchange(true)) {
+                iidx_pace_stop();
                 splash_abort();
-                fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "error on the boot check screen; loading screen closed so it shows");
+                fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "error on the boot check screen (item %zu); loading screen closed so it shows", i);
             }
             break;
         }
@@ -141,8 +150,16 @@ std::vector<std::pair<std::string, const uint8_t *>> registry(const Module &game
 
 }
 
+bool iidx_pace_hooks_ready() {
+    return monitor_hooked.load(std::memory_order_acquire) && attract_hooked.load(std::memory_order_acquire);
+}
+
 void iidx_boot_finished() {
+    iidx_pace_stop();
+    splash_finish();
+    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "boot finished at %.3fs", fb_uptime());
     boot_files_finished();
+    read_ahead_finished();
     charts_finished();
     fonts_finished();
     lz_report();
@@ -153,8 +170,7 @@ void iidx_boot_finished() {
     glyph_report();
     outline_report();
     glyph_flush();
-    splash_finish();
-    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "boot finished at %.3fs", fb_uptime());
+    trace_flush();
 }
 
 static bool apply(const Module &game) {
@@ -165,7 +181,7 @@ static bool apply(const Module &game) {
         splash_abort();
         return false;
     }
-    bool any = false, ends = false;
+    bool any = false, ends = false, mon = false;
     for (size_t i = 0; i < count; i++) {
         labels[i] = std::string("scene ") + traced[i];
         const uint8_t *target = nullptr;
@@ -174,6 +190,11 @@ static bool apply(const Module &game) {
         bool on = hook(labels[i].c_str(), target, detours[i], reinterpret_cast<void **>(&originals[i]));
         any |= on;
         ends |= on && is_attract(traced[i]);
+        mon |= on && std::strcmp(traced[i], "MONITOR_CHECK") == 0;
+    }
+    if (!g_dry_run) {
+        monitor_hooked.store(mon, std::memory_order_release);
+        attract_hooked.store(ends, std::memory_order_release);
     }
     if (!ends) {
         fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "scene trace: the title screen cannot be detected in this version; loading screen closed");

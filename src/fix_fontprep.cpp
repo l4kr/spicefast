@@ -1,5 +1,7 @@
 #include <windows.h>
 
+#include <atomic>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -19,8 +21,10 @@ AddFontFn real_add;
 FontPrep prep;
 std::vector<FontSeen> expected;
 std::wstring root;
+std::mutex prep_lock;
+bool prep_started = false;
 volatile LONG claimed = 0, by_game = 0, done = 0;
-double ready_at = 0;
+std::atomic<double> ready_at{0.0};
 
 std::wstring list_path() { return cache_dir() + L"fonts.txt"; }
 
@@ -54,18 +58,57 @@ void write_text(const std::wstring &target, const std::string &text) {
 }
 
 DWORD WINAPI prepare(void *) {
-    for (size_t i = 0; i < expected.size(); i++) {
-        std::vector<uint8_t> bytes;
+    std::vector<std::vector<uint8_t>> files(expected.size());
+    std::vector<uint8_t> ok(expected.size(), 0);
+    std::atomic<size_t> next{0};
+    auto read_work = [&] {
+        for (size_t i; !done && (i = next.fetch_add(1)) < expected.size();) {
+            auto &want = expected[i];
+            std::vector<uint8_t> bytes;
+            if (read_file(root + L"\\" + want.path, bytes, want.size) && bytes.size() == want.size &&
+                (want.hash == 0 || font_hash(bytes.data(), bytes.size()) == want.hash)) {
+                files[i] = std::move(bytes);
+                ok[i] = 1;
+            }
+        }
+    };
+    unsigned workers = expected.size() > 1 ? 2 : 1;
+    std::vector<std::thread> pool;
+    for (unsigned t = 1; t < workers; t++) {
+        try {
+            pool.emplace_back(read_work);
+        } catch (...) {
+            break;
+        }
+    }
+    read_work();
+    for (auto &t : pool)
+        if (t.joinable()) t.join();
+    for (size_t i = 0; i < expected.size() && !done; i++) {
         HANDLE h = nullptr;
         DWORD count = 0;
-        auto &want = expected[i];
-        if (read_file(root + L"\\" + want.path, bytes, want.size) && bytes.size() == want.size &&
-            (want.hash == 0 || font_hash(bytes.data(), bytes.size()) == want.hash))
-            h = real_add(bytes.data(), DWORD(bytes.size()), nullptr, &count);
-        if (!prep.provide(i, std::move(bytes), h, count) && h) RemoveFontMemResourceEx(h);
+        if (ok[i]) h = ::AddFontMemResourceEx(files[i].data(), DWORD(files[i].size()), nullptr, &count);
+        if (!prep.provide(i, std::move(files[i]), h, count) && h) RemoveFontMemResourceEx(h);
     }
-    ready_at = fb_uptime();
+    ready_at.store(fb_uptime(), std::memory_order_release);
     return 0;
+}
+
+void start_prep_early(const std::wstring &dir) {
+    if (dir.empty()) return;
+    std::lock_guard<std::mutex> g(prep_lock);
+    if (prep_started) return;
+    auto list = load_fonts(read_text(list_path()));
+    if (list.empty()) return;
+    root = dir;
+    expected = std::move(list);
+    prep.expect(expected);
+    prep_started = true;
+    HANDLE t = CreateThread(nullptr, 0, prepare, nullptr, 0, nullptr);
+    if (t)
+        CloseHandle(t);
+    else
+        prep.unclaimed();
 }
 
 HANDLE WINAPI add_font(PVOID data, DWORD size, PVOID reserved, DWORD *count) {
@@ -85,18 +128,22 @@ HANDLE WINAPI add_font(PVOID data, DWORD size, PVOID reserved, DWORD *count) {
 std::wstring where_is(const FontSeen &call) {
     for (auto &f : expected)
         if (f.size == call.size && f.hash == call.hash) return f.path;
-    WIN32_FIND_DATAW fd;
-    HANDLE find = FindFirstFileW((root + L"\\data\\font\\*").c_str(), &fd);
-    if (find == INVALID_HANDLE_VALUE) return {};
     std::wstring found;
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        if ((uint64_t(fd.nFileSizeHigh) << 32 | fd.nFileSizeLow) != call.size) continue;
-        std::wstring rel = std::wstring(L"data\\font\\") + fd.cFileName;
-        std::vector<uint8_t> bytes;
-        if (read_file(root + L"\\" + rel, bytes, call.size) && font_hash(bytes.data(), bytes.size()) == call.hash) found = rel;
-    } while (found.empty() && FindNextFileW(find, &fd));
-    FindClose(find);
+    const wchar_t *dirs[] = {L"data\\font\\", L"data\\graphics\\font\\", L"data\\others\\"};
+    for (const wchar_t *sub : dirs) {
+        if (!found.empty()) break;
+        WIN32_FIND_DATAW fd;
+        HANDLE find = FindFirstFileW((root + L"\\" + sub + L"*").c_str(), &fd);
+        if (find == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if ((uint64_t(fd.nFileSizeHigh) << 32 | fd.nFileSizeLow) != call.size) continue;
+            std::wstring rel = std::wstring(sub) + fd.cFileName;
+            std::vector<uint8_t> bytes;
+            if (read_file(root + L"\\" + rel, bytes, call.size) && font_hash(bytes.data(), bytes.size()) == call.hash) found = rel;
+        } while (found.empty() && FindNextFileW(find, &fd));
+        FindClose(find);
+    }
     return found;
 }
 
@@ -141,8 +188,7 @@ std::vector<FontSeen> discover_fonts(const Module &game, void **slot) {
         }
     }
     if (!table_rva || !count || count > 64) return out;
-    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(game.base + reinterpret_cast<const IMAGE_DOS_HEADER *>(game.base)->e_lfanew);
-    if (uint64_t(table_rva) + count * sizeof(void *) > nt->OptionalHeader.SizeOfImage) return out;
+    if (!in_rdata(game, game.base + table_rva, count * sizeof(void *))) return out;
     auto table = reinterpret_cast<const char *const *>(game.base + table_rva);
     for (size_t i = 0; i < count; i++) {
         const char *p = table[i];
@@ -166,31 +212,43 @@ std::vector<FontSeen> discover_fonts(const Module &game, void **slot) {
 bool apply(const Module &game) {
     const char *what = "font registration ahead of the game";
     void **slot = find_iat_slot(game, "GDI32.dll", "AddFontMemResourceEx");
-    root = game_root();
-    if (!slot || root.empty()) return hook(what, nullptr, nullptr, nullptr);
+    std::wstring dir = game_root();
+    if (!slot || dir.empty()) return hook(what, nullptr, nullptr, nullptr);
     if (g_dry_run) return patch_iat(slot, nullptr, nullptr);
-    expected = load_fonts(read_text(list_path()));
-    if (expected.empty()) expected = discover_fonts(game, slot);
-    prep.expect(expected);
     if (!patch_iat(slot, reinterpret_cast<void *>(add_font), reinterpret_cast<void **>(&real_add))) return false;
-    if (expected.empty()) splash_caching("the game's fonts");
-    if (!expected.empty()) {
-        HANDLE t = CreateThread(nullptr, 0, prepare, nullptr, 0, nullptr);
-        if (t)
-            CloseHandle(t);
-        else
-            prep.unclaimed();
+    bool need_caching_msg = false;
+    {
+        std::lock_guard<std::mutex> g(prep_lock);
+        if (!prep_started) {
+            root = dir;
+            expected = load_fonts(read_text(list_path()));
+            if (expected.empty()) expected = discover_fonts(game, slot);
+            prep.expect(expected);
+            prep_started = true;
+            if (expected.empty()) {
+                need_caching_msg = true;
+            } else {
+                HANDLE t = CreateThread(nullptr, 0, prepare, nullptr, 0, nullptr);
+                if (t)
+                    CloseHandle(t);
+                else
+                    prep.unclaimed();
+            }
+        }
     }
+    if (need_caching_msg) splash_caching("the game's fonts");
     return true;
 }
 
 }
 
+void font_prep_early(const std::wstring &dir) { start_prep_early(dir); }
+
 void fonts_finished() {
     if (!real_add || InterlockedExchange(&done, 1)) return;
     auto left = prep.unclaimed();
     for (void *h : left) RemoveFontMemResourceEx(h);
-    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "fonts: %ld registered ahead of the game (ready at %.2fs), %ld by the game, %zu unused released", claimed, ready_at, by_game, left.size());
+    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "fonts: %ld registered ahead of the game (ready at %.2fs), %ld by the game, %zu unused released", claimed, ready_at.load(std::memory_order_acquire), by_game, left.size());
     std::thread(remember, prep.calls()).detach();
 }
 

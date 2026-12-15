@@ -41,7 +41,7 @@ static std::mutex lock;
 static std::unordered_map<HACMSTREAM, std::unique_ptr<FastStream>> streams;
 static bool verify = false;
 static std::atomic<long> opened{0}, converted{0}, fallback{0}, verified{0}, differed{0};
-static std::atomic<long long> bytes_out{0};
+static std::atomic<long long> bytes_out{0}, decode_ticks{0};
 
 static FastStream *lookup(HACMSTREAM has) {
     std::lock_guard<std::mutex> g(lock);
@@ -167,7 +167,12 @@ static MMRESULT WINAPI conv_hook(HACMSTREAM has, LPACMSTREAMHEADER hdr, DWORD fl
     bool aligned = (flags & ACM_STREAMCONVERTF_BLOCKALIGN) != 0 || (hdr->cbSrcLength % fs->fmt.block_align) == 0;
     if ((flags & ~ok_flags) == 0 && aligned) {
         uint32_t su = 0, du = 0;
-        if (adpcm_decode(fs->fmt, hdr->pbSrc, hdr->cbSrcLength, hdr->pbDst, hdr->cbDstLength, su, du)) {
+        LARGE_INTEGER t0{}, t1{};
+        QueryPerformanceCounter(&t0);
+        bool ok = adpcm_decode(fs->fmt, hdr->pbSrc, hdr->cbSrcLength, hdr->pbDst, hdr->cbDstLength, su, du);
+        QueryPerformanceCounter(&t1);
+        if (ok) {
+            decode_ticks.fetch_add(t1.QuadPart - t0.QuadPart, std::memory_order_relaxed);
             hdr->cbSrcLengthUsed = su;
             hdr->cbDstLengthUsed = du;
             converted++;
@@ -236,8 +241,11 @@ static MMRESULT WINAPI close_hook(HACMSTREAM has, DWORD flags) {
 
 void adpcm_report() {
     if (opened.load() == 0) return;
-    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "adpcm: %ld streams, %ld decoded (%.1f MB), %ld fallback, %ld verified, %ld differed",
-           opened.load(), converted.load(), bytes_out.load() / 1048576.0, fallback.load(), verified.load(), differed.load());
+    LARGE_INTEGER f{};
+    QueryPerformanceFrequency(&f);
+    double ms = f.QuadPart ? double(decode_ticks.load()) * 1000.0 / f.QuadPart : 0.0;
+    fb_log(SPICE_SDK_LOG_LEVEL_INFO, "adpcm: %ld streams, %ld decoded (%.1f MB in %.1f ms), %ld fallback, %ld verified, %ld differed",
+           opened.load(), converted.load(), bytes_out.load() / 1048576.0, ms, fallback.load(), verified.load(), differed.load());
 }
 
 static bool apply(const Module &game) {
