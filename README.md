@@ -91,7 +91,9 @@ On first launch, Spicefast will cache data to %LOCALAPPDATA%\spicefast
 
 ### GITADORA
 
-- Supports GuitarFreaks and DrumMania on GALAXY WAVE DELTA (M32). Across 30 consecutive boots on the test PC with warm caches, the median time from process start to the game's `boot finished` marker was 2.33 seconds (2.24 to 2.73 seconds), down from roughly 75 seconds stock.
+**Reaches the title screen in about 2.5 seconds instead of 75: 97% faster.**
+
+- Supports GuitarFreaks and DrumMania on GALAXY WAVE DELTA (M32). Median of 30 warm boots on the test PC: 2.33 seconds from process start to the game's `boot finished` marker (2.24 to 2.73 seconds), with the title about 0.2 seconds later. Unmodified: 75.4 seconds.
 - Skips warning screens, logos and fixed delays while the game runs its startup checks.
 - Shows title art on both displays during startup. The loading screen closes when an error or backup RAM notice needs attention.
 
