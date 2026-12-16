@@ -8,3 +8,4 @@ tests/bench_lz.cpp
 tests/probe_prop.cpp
 tests/tscmeasure.cpp
 RELEASE.new.md
+AGENTS.md
