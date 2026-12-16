@@ -269,7 +269,7 @@ int main(int argc, char **argv) {
         {"wave sv7 update", {0x545F10}},
         {"wave clear skip", {0x545F49}},
         {"online update", {0x519510}},
-        {"warning screen", {0x5A2647}},
+        {"warning screen", {0x5A2644}},
         {"loader idle wait", {0x65AFA0}},
         {"boot end", {0x5A3550}},
         {"load poll wait", {0x660207}},

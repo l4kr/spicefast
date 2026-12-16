@@ -35,6 +35,7 @@
 #include "../src/instance_lock.h"
 #include "../src/ip_table.h"
 #include "../src/launch_args.h"
+#include "../src/once_pick.h"
 #include "../src/outline_pass.h"
 #include "../src/read_ahead.h"
 #include "../src/rect_copy.h"
@@ -3904,7 +3905,19 @@ static void test_read_ahead() {
     check(over_budget.size() == 1 && over_budget[0].rel_path == L"data\\a.ifs", "read ahead enforces total budget while parsing");
 }
 
+static void test_once_pick() {
+    auto mem = static_cast<uint8_t *>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    mem[0] = 0xC3;
+    int boot = 0, later = 0;
+    write_once_pick(mem + 16, &boot, &later, mem);
+    auto pick = reinterpret_cast<void *(*)()>(mem + 16);
+    check(pick() == &boot, "the warning and logo screens are skipped the first time, while booting");
+    check(pick() == &later && pick() == &later, "every later attract loop plays the warning and logo screens");
+    VirtualFree(mem, 0, MEM_RELEASE);
+}
+
 int main() {
+    test_once_pick();
     test_flat_cache();
     test_read_ahead();
     test_drive_ahead();

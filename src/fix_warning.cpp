@@ -1,6 +1,7 @@
 #include <cstring>
 
 #include "fixes.h"
+#include "once_pick.h"
 #include "scan.h"
 
 const uint8_t *warning_ready_callback(const Module &game) {
@@ -32,8 +33,15 @@ static bool apply(const Module &game) {
     auto old_target = rel32_target(lea, 3, 7);
     if (!in_text(game, old_target, 1) || old_target == last) return patch_bytes("warning screen", nullptr, nullptr, 0);
 
-    int32_t disp = static_cast<int32_t>(last - (lea + 7));
-    return patch_bytes("warning screen", lea + 3, &disp, sizeof(disp));
+    if (g_dry_run) return patch_bytes("warning screen", lea, nullptr, 0);
+    auto stub = near_alloc(lea, once_pick_size);
+    if (!stub) return patch_bytes("warning screen", nullptr, nullptr, 0);
+    write_once_pick(stub, last, old_target, lea + 7);
+    FlushInstructionCache(GetCurrentProcess(), stub, once_pick_size);
+    uint8_t jump[7] = {0xE9, 0, 0, 0, 0, 0x90, 0x90};
+    int32_t disp = static_cast<int32_t>(stub - (lea + 5));
+    std::memcpy(jump + 1, &disp, sizeof(disp));
+    return patch_bytes("warning screen", lea, jump, sizeof(jump));
 }
 
 Fix fix_warning() { return {"skip the warning and logo screens", apply}; }
