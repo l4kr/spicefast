@@ -236,7 +236,7 @@ static void library_loaded(HMODULE m) {
     relay_console();
     install_tsc();
     splash_d3d_arm();
-    if ((current_game() == GameKind::Vortex || current_game() == GameKind::Iidx) && GetModuleHandleW(L"d3d9.dll")) splash_d3d_warm_driver();
+    if (!fb_off("d3d") && (current_game() == GameKind::Vortex || current_game() == GameKind::Iidx) && GetModuleHandleW(L"d3d9.dll")) splash_d3d_warm_driver();
     SetLastError(err);
     game_loaded(m);
 }
@@ -275,7 +275,7 @@ void install_spice_side() {
     auto snap = find_iat_slot(exe, "KERNEL32.dll", "CreateToolhelp32Snapshot");
     auto first = find_iat_slot(exe, "KERNEL32.dll", "Thread32First");
     auto next = find_iat_slot(exe, "KERNEL32.dll", "Thread32Next");
-    if (snaps.ready() && snap && first && next &&
+    if (!fb_off("hooks") && snaps.ready() && snap && first && next &&
         patch_iat(first, reinterpret_cast<void *>(first_hook), reinterpret_cast<void **>(&first_orig)) &&
         patch_iat(next, reinterpret_cast<void *>(next_hook), reinterpret_cast<void **>(&next_orig)) &&
         patch_iat(snap, reinterpret_cast<void *>(snap_hook), reinterpret_cast<void **>(&snap_orig))) {
@@ -299,7 +299,7 @@ void install_spice_side() {
     auto hp = find_iat_slot(exe, "HID.DLL", "HidD_GetProductString");
     auto hm = find_iat_slot(exe, "HID.DLL", "HidD_GetManufacturerString");
     auto hi = find_iat_slot(exe, "HID.DLL", "HidD_GetIndexedString");
-    if (cw && ca && hp && hm && patch_iat(cw, reinterpret_cast<void *>(create_w_hook), reinterpret_cast<void **>(&create_w_orig)) &&
+    if (!fb_off("hid") && cw && ca && hp && hm && patch_iat(cw, reinterpret_cast<void *>(create_w_hook), reinterpret_cast<void **>(&create_w_orig)) &&
         patch_iat(ca, reinterpret_cast<void *>(create_a_hook), reinterpret_cast<void **>(&create_a_orig)) &&
         patch_iat(hp, reinterpret_cast<void *>(product_hook), reinterpret_cast<void **>(&product_orig)) &&
         patch_iat(hm, reinterpret_cast<void *>(maker_hook), reinterpret_cast<void **>(&maker_orig))) {

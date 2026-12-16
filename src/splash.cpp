@@ -592,7 +592,7 @@ static void tick() {
         std::wcscpy(status, L"Checking display...");
     else if (first_boot || caching_shown)
         std::wcscpy(status, L"Caching...");
-    if (finish_at < 0 && !finished && t > pace.give_up() && !aborted.exchange(true)) {
+    if (finish_at < 0 && !finished && t > pace.give_up() && !fb_off("giveup") && !aborted.exchange(true)) {
         fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "boot is taking unusually long; loading screen closed");
         report_stall("boot stalled");
     }

@@ -65,52 +65,54 @@ Boots in ~5–10 s instead of ~55+ s, cutting the monitor check from ~17–80 s 
 
 | What was slow | Saved | How |
 |---|---:|---|
-| Monitor check | ~17–80 s → ~1 s | Measures the display's real refresh and passes the exact rate; paces frames during play when the game doesn't sync |
-| Warning and logo screens | ~18 s | Skipped via the game's skip path |
-| Chart stats for every song | ~3 s | Scanned on several cores (~0.5 s) on first launch; cached after that |
-| Song clear rates | 2 server round trips | Replays the last saved server reply during boot; normal checks after boot refresh it |
-| Device and backup check pauses | — | Skips fixed pauses between device checks and after the backup data check |
-| Boot files | — | Opened ahead of time on several threads |
-| Fonts | — | Registers fonts ahead of time; batches font texture uploads together |
-| Text outlines and atlas packing | — | Faster drop-in outline pass with byte-identical output; atlas packing ~2x faster |
-| Windows event log scan | — | On spice2x before 26-12-07, pre-reads the log in bulk on a spare thread; reused only if unchanged |
-| Asset decompression | — | Faster byte-identical avs LZ decoder; textures pre-decode on spare cores if input matches |
-| Card reader | — | Skips settle and line-quiet timers on spice's emulated reader only |
-| Font glyphs | — | Replays cached glyph outlines, byte-identical to GDI |
-| Hook setup | — | Lists only this process's threads when hooking; indexes patch targets in one pass |
-| CPU clock calibration | ~0.5 s | Reuses the first boot's calibrated rate after a 20 ms check |
-| avs memory copies | — | Replaces avs's byte-by-byte copy loop with CRT memcpy |
-| Input device names | — | Reuses input device names cached from the last boot |
-| Audio decoding | — | Faster drop-in decoder with byte-identical output |
+| Chart stats for every song | ~2.5 s | Scanned on several cores (~0.5 s) on first launch; cached after that |
+| Fonts | ~2.5 s | Registers fonts ahead of time; batches font texture uploads together |
+| Font glyphs | ~1.1 s | Replays cached glyph outlines, byte-identical to GDI |
+| Warning and logo screens | ~0.7 s | Skipped via the game's skip path |
+| Boot frame cap | ~0.7 s | Draws boot frames without waiting for the display, except during the monitor check |
+| Text outlines and atlas packing | ~0.6 s | Faster drop-in outline pass with byte-identical output; atlas packing ~2x faster |
+| Asset decompression | ~0.6 s | Faster byte-identical avs LZ decoder; textures pre-decode on spare cores if input matches |
+| Card reader | ~0.5 s | Skips settle and line-quiet timers on spice's emulated reader only |
+| Hook setup | ~0.5 s | Lists only this process's threads when hooking; indexes patch targets in one pass |
+| CPU clock calibration | ~0.4 s | Reuses the first boot's calibrated rate after a 20 ms check |
+| Graphics driver | ~0.4 s | Warms up Direct3D 9 in the background |
+| Monitor check | 0–11 s | Measures the display's real refresh and passes the exact rate; paces frames during play when the game doesn't sync |
+| Song clear rates | <0.1 s | Replays the last saved server reply during boot; normal checks after boot refresh it |
+| Device and backup check pauses | <0.1 s | Skips fixed pauses between device checks and after the backup data check |
+| Boot files | <0.1 s | Opened ahead of time on several threads |
+| Windows event log scan | <0.1 s | On spice2x before 26-12-07, pre-reads the log in bulk on a spare thread; reused only if unchanged |
+| avs memory copies | <0.1 s | Replaces avs's byte-by-byte copy loop with CRT memcpy |
+| Input device names | <0.1 s | Reuses input device names cached from the last boot |
+| Audio decoding | <0.1 s | Faster drop-in decoder with byte-identical output |
 
 </details>
 
 ### Dora the Explorer
 
-Boots in ~3 s instead of ~75 s across both guitar and drum modes, with title art shown on both displays while loading.
+Boots in ~2.5 s instead of ~80 s across both guitar and drum modes, with title art shown on both displays while loading.
 
 <details>
 <summary>What gets sped up</summary>
 
 | What was slow | Saved | How |
 |---|---:|---|
-| Warning and logo screens | — | Skips the intro, logo, and warning screens |
-| Boot steps and pauses | — | Runs ready startup steps back to back and skips fixed waits, jacket warm-up pauses, and I/O reset delays |
-| Title screen | — | Avoids loading the title archive twice and runs the opening wipe behind the loading screen |
-| Large XML files | — | Caches the parsed music database and other large XML files between boots |
-| Boot files and archives | — | Remembers files needed at launch and reads them ahead on spare threads |
-| Asset decompression | — | Faster byte-identical avs LZ and texture decoders |
-| Font glyphs and uploads | — | Replays cached glyph outlines, packs the atlas faster, and batches texture uploads together |
-| Fonts | — | Registers fonts and prepares the glyph cache ahead of time on a spare thread |
-| Sound banks | — | Continues immediately when data is ready instead of waiting between chunks |
-| Graphics driver | — | Warms up Direct3D 9 in the background when compatible with launch options and other plugins |
-| System checks | — | Reads the Windows event log and drive health data in the background |
-| Card reader | — | Skips settle and line-quiet timers on spice's emulated reader only |
-| ASIO driver lookup | — | Opens the audio driver directly instead of scanning every registered driver |
-| Hook setup | — | Lists only this process's threads when hooking; reuses saved patch matches between boots |
+| Boot steps and pauses | ~47 s | Runs ready startup steps back to back and skips fixed waits, jacket warm-up pauses, and I/O reset delays |
+| Warning and logo screens | ~7.3 s | Skips the intro, logo, and warning screens |
+| Font glyphs and uploads | ~2.8 s | Replays cached glyph outlines, packs the atlas faster, and batches texture uploads together |
+| Hook setup | ~0.8 s | Lists only this process's threads when hooking; reuses saved patch matches between boots |
+| Asset decompression | ~0.7 s | Faster byte-identical avs LZ and texture decoders |
 | CPU clock calibration | ~0.5 s | Reuses the first boot's calibrated rate after a 20 ms check |
-| avs memory copies | — | Replaces avs's byte-by-byte copy loop with CRT memcpy |
-| Input device names | — | Reuses input device names cached from the last boot |
+| Sound banks | ~0.45 s | Continues immediately when data is ready instead of waiting between chunks |
+| Fonts | ~0.35 s | Registers fonts and prepares the glyph cache ahead of time on a spare thread |
+| Boot files and archives | ~0.3 s | Remembers files needed at launch and reads them ahead on spare threads |
+| Graphics driver | ~0.2 s | Warms up Direct3D 9 in the background when compatible with launch options and other plugins |
+| Large XML files | ~0.2 s | Caches the parsed music database and other large XML files between boots |
+| Title screen | ~0.15 s | Avoids loading the title archive twice and runs the opening wipe behind the loading screen |
+| System checks | <0.1 s | Reads the Windows event log and drive health data in the background |
+| Card reader | <0.1 s | Skips settle and line-quiet timers on spice's emulated reader only |
+| ASIO driver lookup | <0.1 s | Opens the audio driver directly instead of scanning every registered driver |
+| avs memory copies | <0.1 s | Replaces avs's byte-by-byte copy loop with CRT memcpy |
+| Input device names | <0.1 s | Reuses input device names cached from the last boot |
 | Network address check | — | Keeps the reported address consistent with spice's `-nicspoof` option to avoid error 5-1506 |
 
 </details>

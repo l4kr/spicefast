@@ -34,6 +34,15 @@ static bool log_file_tried = false;
 static InstanceLock instance;
 static DWORD main_thread = 0;
 
+bool fb_off(const char *key) {
+    static const std::string list = [] {
+        char buf[512]{};
+        DWORD n = GetEnvironmentVariableA("SPICEFAST_OFF", buf, sizeof(buf));
+        return n && n < sizeof(buf) ? "," + std::string(buf, n) + "," : std::string();
+    }();
+    return !list.empty() && key && list.find("," + std::string(key) + ",") != std::string::npos;
+}
+
 double fb_uptime() {
     FILETIME created, exited, kernel, user, now;
     GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
@@ -309,25 +318,30 @@ void install() {
     set_current_game(found.kind);
     Module game = load_module(found.dll);
     fb_log(SPICE_SDK_LOG_LEVEL_INFO, "game %ls (%ls)", found.dll, found.model);
-    if (!g_dry_run && found.kind == GameKind::Gitadora) {
+    if (!g_dry_run && found.kind == GameKind::Gitadora && !fb_off("d3d")) {
         if (!install_in_loader && warm_up_safe(GetCommandLineW(), GetModuleHandleW(L"unisintr.dll") != nullptr)) splash_d3d_warm_driver();
         else fb_log(SPICE_SDK_LOG_LEVEL_INFO, "graphics driver warm-up skipped: spice still patches modules after the game loads");
     }
     int applied = 0, total = 0;
     ScanMemo scans;
     std::wstring scans_path = game_cache_dir(found.kind) + L"scans.bin";
-    if (!g_dry_run) {
+    bool memo = !g_dry_run && !fb_off("hooks");
+    if (memo) {
         scans.adopt(read_small(scans_path));
         scan_memo_use(&scans);
     }
     for (auto fix : fixes_for(found.kind)) {
+        if (fix.key && fb_off(fix.key)) {
+            fb_log(SPICE_SDK_LOG_LEVEL_INFO, "%s: off by SPICEFAST_OFF", fix.name);
+            continue;
+        }
         total++;
         if (fix.apply(game)) {
             applied++;
             fb_log(SPICE_SDK_LOG_LEVEL_INFO, "%s: on", fix.name);
         }
     }
-    if (!g_dry_run) {
+    if (memo) {
         ScanMemoStats s = scan_memo_stats();
         scan_memo_use(nullptr);
         fb_log(SPICE_SDK_LOG_LEVEL_MISC, "code search: %zu of %zu found from the last boot", s.hits, s.hits + s.misses);
@@ -345,7 +359,7 @@ void install() {
     }
     if (!g_dry_run) state.store(enabled ? InstallState::Active : InstallState::Failed, std::memory_order_release);
     fb_log(SPICE_SDK_LOG_LEVEL_INFO, enabled ? "%d of %d boot fixes active" : "%d of %d boot fixes prepared, but hook activation failed", applied, total);
-    if (!g_dry_run && enabled && scans.dirty()) {
+    if (memo && enabled && scans.dirty()) {
         auto job = new std::pair<std::wstring, std::vector<uint8_t>>(scans_path, scans.blob());
         HANDLE t = CreateThread(nullptr, 0, [](void *arg) -> DWORD {
             auto j = static_cast<std::pair<std::wstring, std::vector<uint8_t>> *>(arg);
@@ -414,21 +428,21 @@ struct EarlyBootstrapArgs {
 static DWORD WINAPI early_bootstrap(void *param) {
     std::unique_ptr<EarlyBootstrapArgs> args(static_cast<EarlyBootstrapArgs *>(param));
     if (!args || args->kind == GameKind::Unknown) return 0;
-    start_tsc_early();
+    if (!fb_off("tsc")) start_tsc_early();
     if (!GetModuleHandleW(L"d3d9.dll")) LoadLibraryW(L"d3d9.dll");
     splash_d3d_arm();
-    splash_d3d_warm_driver();
-    glyph_preload_start();
+    if (!fb_off("d3d")) splash_d3d_warm_driver();
+    if (!fb_off("glyphs")) glyph_preload_start();
     if (args->kind == GameKind::Vortex) outline_preload_start();
     if (args->kind == GameKind::Iidx) {
-        monitor_vblanks_early();
-        charts_preload_start();
+        if (!fb_off("monitor")) monitor_vblanks_early();
+        if (!fb_off("charts")) charts_preload_start();
     }
     if (!args->folder.empty()) {
-        boot_files_early(args->folder);
-        read_ahead_early(args->folder);
-        font_prep_early(args->folder);
-        lz_prefetch_early(args->folder, args->kind);
+        if (!fb_off("files")) boot_files_early(args->folder);
+        if (!fb_off("files")) read_ahead_early(args->folder);
+        if (!fb_off("fonts")) font_prep_early(args->folder);
+        if (!fb_off("lz")) lz_prefetch_early(args->folder, args->kind);
     }
     return 0;
 }
@@ -462,13 +476,13 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
         GameDll loaded = find_game_dll();
         set_current_game(loaded.module ? loaded.kind : game_in_folder(folder));
         if (current_game() == GameKind::Gitadora) {
-            start_tsc_early();
-            gd_afp_early();
+            if (!fb_off("tsc")) start_tsc_early();
+            if (!fb_off("files")) gd_afp_early();
             splash_set_theme(gitadora_theme());
             splash_d3d_shrink_large(true);
             splash_start();
             splash_d3d_arm();
-            if (!loaded.module) gd_drive_early_if_known();
+            if (!loaded.module && !fb_off("checks")) gd_drive_early_if_known();
         } else if (current_game() != GameKind::Unknown) {
             GameKind kind = current_game();
             splash_set_theme(kind == GameKind::Iidx ? iidx_theme() : vortex_theme());

@@ -20,7 +20,10 @@ struct Module {
 struct Fix {
     const char *name;
     bool (*apply)(const Module &game);
+    const char *key = nullptr;
 };
+
+bool fb_off(const char *key);
 
 void fb_log(int level, const char *fmt, ...);
 Module load_module(const wchar_t *name);

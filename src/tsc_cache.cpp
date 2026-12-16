@@ -349,7 +349,14 @@ void install_tsc() {
     Module avs = load_module(L"avs2-core.dll");
     if (!avs.text) return;
     done = true;
-    auto fn = find_tsc_calibration(avs, reinterpret_cast<void ***>(&rdtsc_slot));
+    auto fn = fb_off("tsc") ? nullptr : find_tsc_calibration(avs, reinterpret_cast<void ***>(&rdtsc_slot));
+    if (fb_off("tsc")) {
+        if (auto clear = find_heap_clear(avs)) {
+            avs_memset = reinterpret_cast<MemsetFn>(const_cast<uint8_t *>(rel32_target(clear, 1, 5)));
+            redirect_call("avs heap clear", clear, reinterpret_cast<void *>(zero_heap));
+        }
+        return;
+    }
     if (!fn) {
         if (skip_inline_calibration(avs))
             fb_log(SPICE_SDK_LOG_LEVEL_INFO, "cpu clock rate measured during spice's startup instead of a 0.5 s pause: on");

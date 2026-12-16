@@ -51,15 +51,27 @@ Fix fix_readahead();
 Fix fix_iidxpace();
 Fix fix_sdvxpace();
 
+static Fix as(const char *key, Fix fix) {
+    fix.key = key;
+    return fix;
+}
+
 std::vector<Fix> fixes_for(GameKind kind) {
     switch (kind) {
     case GameKind::Vortex:
         return {fix_camera(), fix_serial(), fix_backup(), fix_wave(), fix_online(), fix_warning(),
                 fix_eventlog(), fix_loader(), fix_settle(), fix_sound(), fix_propcache(), fix_cstream(), fix_mfcache(), fix_fontprep(), fix_glyph(), fix_avsmem(), fix_waveasync(), fix_outline(), fix_bootscene(), fix_sleeps(), fix_lzprefetch(), fix_fontasync(), fix_adpcm(), fix_bootfiles(), fix_readahead(), fix_asio(), fix_sdvxpace()};
     case GameKind::Iidx:
-        return {fix_iidxscene(), fix_bootfiles(), fix_readahead(), fix_monitorcheck(), fix_monitorrate(), fix_iidxlogo(), fix_iidxwaits(), fix_iidxbackup(), fix_iidxcharts(), fix_iidxfonts(), fix_iidxoutline(), fix_iidxpack(), fix_iidxifs(), fix_xrpccache(), fix_serial(), fix_eventlog(), fix_cstream(), fix_fontprep(), fix_glyph(), fix_avsmem(), fix_adpcm(), fix_asio(), fix_iidxpace()};
+        return {fix_iidxscene(), as("files", fix_bootfiles()), as("files", fix_readahead()), as("monitor", fix_monitorcheck()), as("monitor", fix_monitorrate()),
+                as("logo", fix_iidxlogo()), as("waits", fix_iidxwaits()), as("waits", fix_iidxbackup()), as("charts", fix_iidxcharts()), as("fonts", fix_iidxfonts()),
+                as("outline", fix_iidxoutline()), as("outline", fix_iidxpack()), as("lz", fix_iidxifs()), as("clear", fix_xrpccache()), as("serial", fix_serial()),
+                as("checks", fix_eventlog()), as("lz", fix_cstream()), as("fonts", fix_fontprep()), as("glyphs", fix_glyph()), as("memcpy", fix_avsmem()),
+                as("audio", fix_adpcm()), as("asio", fix_asio()), as("pace", fix_iidxpace())};
     case GameKind::Gitadora:
-        return {fix_gdwaits(), fix_gdglyph(), fix_gdpack(), fix_gdlzss(), fix_gdafp(), fix_gdaddr(), fix_serial(), fix_eventlog(), fix_cstream(), fix_bootfiles(), fix_readahead(), fix_fontprep(), fix_gdcache(), fix_avsmem(), fix_gdasio(), fix_propcache(), fix_gddrive(), fix_gdboot()};
+        return {fix_gdwaits(), as("glyphs", fix_gdglyph()), as("glyphs", fix_gdpack()), as("lz", fix_gdlzss()), as("files", fix_gdafp()), as("addr", fix_gdaddr()),
+                as("serial", fix_serial()), as("checks", fix_eventlog()), as("lz", fix_cstream()), as("files", fix_bootfiles()), as("files", fix_readahead()),
+                as("fonts", fix_fontprep()), as("glyphs", fix_gdcache()), as("memcpy", fix_avsmem()), as("asio", fix_gdasio()), as("xml", fix_propcache()),
+                as("checks", fix_gddrive()), fix_gdboot()};
     default:
         return {};
     }

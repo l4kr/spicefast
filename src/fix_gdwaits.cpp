@@ -222,12 +222,13 @@ bool banks(const Module &game) {
 }
 
 bool apply(const Module &game) {
-    bool e = io_reset(game);
-    bool f = banks(game);
-    bool a = warning(game);
-    bool b = jacket(game);
-    bool c = retries(game);
-    bool d = coin(game);
+    bool steps = !fb_off("steps");
+    bool e = steps && io_reset(game);
+    bool f = !fb_off("banks") && banks(game);
+    bool a = !fb_off("logo") && warning(game);
+    bool b = steps && jacket(game);
+    bool c = steps && retries(game);
+    bool d = steps && coin(game);
     return a || b || c || d || e || f;
 }
 

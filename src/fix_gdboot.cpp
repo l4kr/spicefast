@@ -46,6 +46,8 @@ Present present_orig = nullptr;
 Raise raise_orig = nullptr;
 Raise screen_orig = nullptr;
 void **delay_slot = nullptr;
+bool fast_steps = true;
+bool fast_title = true;
 
 size_t image_size(const Module &m);
 
@@ -80,7 +82,7 @@ uint64_t __fastcall update(void *self, uint64_t a, uint64_t b, uint64_t c) {
         runs++;
         if (test_gate[I] && uint32_t(r) != 0) end_boot("the game opened the test menu");
         if (backup_state && gd_backup_notice(*backup_state)) end_boot("the game is showing a backup RAM notice");
-    } while (booting && gd_keep_stepping(r, runs, now() - start, freq.QuadPart));
+    } while (booting && fast_steps && gd_keep_stepping(r, runs, now() - start, freq.QuadPart));
     return r;
 }
 
@@ -121,7 +123,7 @@ uint64_t __fastcall title_update(void *self, uint64_t a, uint64_t b, uint64_t c)
         r = title_update_orig(self, a, b, c);
         runs++;
         if (booting && gd_title_shown(r, *title_wipe, title_at ? now() - title_at : 0, freq.QuadPart)) finish_boot();
-        again = gd_title_repeat(before, *wipe_frames, *title_wipe);
+        again = fast_title && gd_title_repeat(before, *wipe_frames, *title_wipe);
     } while (booting && again && gd_keep_stepping(r, runs, now() - start, freq.QuadPart));
     return r;
 }
@@ -152,7 +154,7 @@ uint64_t __fastcall present() {
         end_boot("the loading screen closed early");
     }
     if (booting && gd_boot_overdue(fb_uptime())) end_boot("still booting after two minutes");
-    if (booting) {
+    if (booting && fast_steps) {
         int64_t t = now();
         if (!gd_present_due(t, last_present, freq.QuadPart)) return 0;
         last_present = t;
@@ -161,12 +163,12 @@ uint64_t __fastcall present() {
 }
 
 void __fastcall delay(uint64_t ms) {
-    if (booting) return;
+    if (booting && fast_steps) return;
     reinterpret_cast<Delay>(*delay_slot)(ms);
 }
 
 BOOL WINAPI yield() {
-    if (booting) return FALSE;
+    if (booting && fast_steps) return FALSE;
     return SwitchToThread();
 }
 
@@ -374,6 +376,8 @@ bool lift_frame_cap(const Module &game) {
 
 bool apply(const Module &game) {
     QueryPerformanceFrequency(&freq);
+    fast_steps = !fb_off("steps");
+    fast_title = !fb_off("title");
     auto slots = step_slots(game);
     std::vector<int> ids;
     ids.reserve(slots.size());
@@ -405,7 +409,7 @@ bool apply(const Module &game) {
     for (size_t i = at_title - 4; i <= at_title - 1; i++) stepping.push_back(i);
     for (size_t k = 0; k < stepping.size(); k++) {
         auto upd = code_at(game, slots[stepping[k]].at, 0x10);
-        skipped[k] = skip_matches(game, slots[stepping[k]].id, upd);
+        skipped[k] = !fb_off("logo") && skip_matches(game, slots[stepping[k]].id, upd);
         if (skipped[k] && g_dry_run) g_planned.emplace_back("boot skips", upd);
         step_ids[k] = slots[stepping[k]].id;
         test_gate[k] = test_gate_matches(slots[stepping[k]].id, upd);

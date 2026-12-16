@@ -472,7 +472,7 @@ static bool apply(const Module &game) {
     if (!glyph || !addfont) return hook("glyph cache", nullptr, nullptr, nullptr);
     dir = cache_dir();
     verify = GetFileAttributesW((dir + L"verify-glyph").c_str()) != INVALID_FILE_ATTRIBUTES;
-    if (!g_dry_run) start_preload();
+    if (!g_dry_run && !fb_off("fonts")) start_preload();
     if (!patch_iat(addfont, reinterpret_cast<void *>(addfont_hook), reinterpret_cast<void **>(&addfont_orig)) ||
         !patch_iat(glyph, reinterpret_cast<void *>(glyph_hook), reinterpret_cast<void **>(&glyph_real)) ||
         (glyph_w && !patch_iat(glyph_w, reinterpret_cast<void *>(glyph_hook_w), reinterpret_cast<void **>(&glyph_real_w))))
