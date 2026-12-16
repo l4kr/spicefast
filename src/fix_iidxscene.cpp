@@ -150,6 +150,8 @@ std::vector<std::pair<std::string, const uint8_t *>> registry(const Module &game
 
 }
 
+bool iidx_title_detectable() { return attract_hooked.load(std::memory_order_acquire); }
+
 bool iidx_pace_hooks_ready() {
     return monitor_hooked.load(std::memory_order_acquire) && attract_hooked.load(std::memory_order_acquire);
 }

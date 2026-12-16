@@ -3373,6 +3373,9 @@ static int fake_get(void *h, uintptr_t kind, void *buf, uintptr_t size, const ch
     } else if (kind == 2) {
         if (server.body_error) return server.body_error;
         v = fake_bodies[h];
+        size_t n = v.size() < size ? v.size() : static_cast<size_t>(size);
+        std::memcpy(buf, v.data(), n);
+        return static_cast<int>(n);
     } else {
         return -9;
     }
@@ -3412,7 +3415,7 @@ static std::string game_call(XrpcCache &cache, const char *url, const char *info
     seen += " status=" + std::to_string(cache.ctrl(h, 2, 0, 0));
     char buf[256];
     for (const char *name : {"X-Eamuse-Info", "X-Compress", "X-Meta", "X-RPCMeta"}) {
-        int n = cache.get(h, 1, buf, 0x40, name);
+        int n = cache.get(h, 1, buf, std::strcmp(name, "X-Eamuse-Info") == 0 ? 0x40 : 0x20, name);
         seen += std::string(" ") + name + "=" + std::to_string(n) + ":" + (n > 0 ? std::string(buf, buf + n) : "");
     }
     int n = cache.get(h, 2, buf, sizeof(buf), nullptr);
@@ -3504,14 +3507,122 @@ static void test_xrpc_cache() {
             second = game_call(boot2, crate_url, "1-11111111-2222", "lz77", crate_b);
             check(server.requests == before, "second boot answers music.crate without contacting the server");
             check(second == first, "the game reads the same status, headers and body as the first boot");
-            check(destroyed == 1, "the unused connection is still released");
+            check(destroyed == 0, "the replayed connection is kept for the refresh after boot");
             check(boot2.replayed() == 1, "the replay is counted");
             game_call(boot2, crate_url, "1-5f3a2b1c-abcd", "none", crate_c);
             check(server.requests == before + 1, "a crate request with other arguments still goes to the server");
             boot2.boot_finished();
+            check(server.requests == before + 2, "right after boot, the replayed request is sent to the server");
+            check(server.urls.back() == crate_url, "the refresh asks for the same clear rates");
+            check(destroyed == 2, "the refreshed connection is released afterwards");
+            check(boot2.refreshed() == 1, "the refresh is counted");
             third = game_call(boot2, crate_url, "1-11111111-2222", "lz77", crate_b);
-            check(server.requests == before + 2, "after boot, music.crate goes to the server again");
+            check(server.requests == before + 3, "after boot, music.crate goes to the server again");
             check(third.find("reply-two") != std::string::npos, "after boot, the game sees the server's current reply");
+        }
+        server.served = "reply-three";
+        {
+            XrpcCache boot2b(api, dir, false);
+            std::string seen = game_call(boot2b, crate_url, "1-5f3a2b1c-abcd", "lz77", crate_a);
+            check(seen.find("reply-two") != std::string::npos, "a boot replays the copy saved last time");
+            boot2b.boot_finished();
+        }
+        {
+            XrpcCache boot2c(api, dir, false);
+            std::string seen = game_call(boot2c, crate_url, "1-5f3a2b1c-abcd", "lz77", crate_a);
+            check(seen.find("reply-three") != std::string::npos, "clear rates are never more than one boot old, even when the game only asks during boot");
+            server.status = 500;
+            boot2c.boot_finished();
+            server.status = 200;
+        }
+        {
+            XrpcCache boot2d(api, dir, false);
+            std::string seen = game_call(boot2d, crate_url, "1-5f3a2b1c-abcd", "lz77", crate_a);
+            check(seen.find("reply-three") != std::string::npos, "a failed refresh keeps the last good copy");
+            server.served = std::string(257, 'x');
+            boot2d.boot_finished();
+        }
+        {
+            XrpcCache boot2e(api, dir, false);
+            std::string seen = game_call(boot2e, crate_url, "1-5f3a2b1c-abcd", "lz77", crate_a);
+            check(seen.find("reply-three") != std::string::npos, "a refreshed reply too big for the game's buffer is not saved, even when the read is cut short");
+            server.served = std::string(256, 'y');
+            boot2e.boot_finished();
+        }
+        {
+            XrpcCache boot2x(api, dir, false);
+            std::string seen = game_call(boot2x, crate_url, "1-5f3a2b1c-abcd", "lz77", crate_a);
+            check(seen.find(std::string(256, 'y')) != std::string::npos, "a refreshed reply that exactly fills the game's buffer is saved");
+            server.served = "reply-four";
+            boot2x.boot_finished();
+        }
+        {
+            XrpcCache boot2y(api, dir, true);
+            game_call(boot2y, crate_url, "1-5f3a2b1c-abcd", "lz77", crate_a);
+            int before = server.requests, gone = destroyed;
+            int scheduled = boot2y.boot_finished();
+            check(server.requests == before && destroyed == gone + 1, "with no AVS thread to run on, a kept connection is released without a refresh");
+            check(scheduled == 0, "a refresh that could not start is not reported as running");
+        }
+        {
+            static XrpcCache *spawned_for = nullptr;
+            static int (*spawned_fn)(void *) = nullptr;
+            static void *spawned_arg = nullptr;
+            XrpcCache boot2z(api, dir, true);
+            spawned_for = &boot2z;
+            boot2z.spawn = [](int (*fn)(void *), void *arg) {
+                spawned_fn = fn;
+                spawned_arg = arg;
+                return 1;
+            };
+            game_call(boot2z, crate_url, "1-5f3a2b1c-abcd", "lz77", crate_a);
+            int before = server.requests;
+            boot2z.boot_finished();
+            check(spawned_fn && server.requests == before, "the refresh runs on a thread started through AVS, not on the caller");
+            if (spawned_fn) spawned_fn(spawned_arg);
+            check(server.requests == before + 1 && boot2z.refreshed() == 1, "the AVS thread sends the refresh and saves it");
+            spawned_for = nullptr;
+        }
+        {
+            XrpcCache boot2f(api, dir, false);
+            void *h = reinterpret_cast<void *>(static_cast<uintptr_t>(0x9000));
+            std::string info_line = "X-Eamuse-Info: 1-5f3a2b1c-abcd";
+            const char *headers[] = {info_line.c_str(), "X-Compress: lz77", nullptr};
+            auto body = unhex(crate_a);
+            int before = server.requests;
+            boot2f.request(h, 2, crate_url, headers, body.data(), body.size());
+            char buf[256];
+            boot2f.ctrl(h, 2, 0, 0);
+            int n = boot2f.get(h, 2, buf, sizeof(buf), nullptr);
+            check(n > 0 && std::string(buf, buf + n) == "reply-four", "the game reads the saved copy");
+            boot2f.boot_finished();
+            check(server.requests == before, "a connection the game still holds is not refreshed yet");
+            int gone = destroyed;
+            boot2f.destroy(h);
+            check(server.requests == before + 1 && destroyed == gone + 1, "a connection released after boot is refreshed and released at once");
+        }
+        server.served = "reply-two";
+        {
+            XrpcCache boot2g(api, dir, false);
+            void *h = reinterpret_cast<void *>(static_cast<uintptr_t>(0x9100));
+            std::string info_line = "X-Eamuse-Info: 1-5f3a2b1c-abcd";
+            const char *headers[] = {info_line.c_str(), "X-Compress: lz77", nullptr};
+            auto body = unhex(crate_a);
+            int before = server.requests;
+            boot2g.request(h, 2, crate_url, headers, body.data(), body.size());
+            boot2g.ctrl(h, 2, 0, 0);
+            boot2g.request(h, 2, crate_url, headers, body.data(), body.size());
+            char buf[256];
+            boot2g.get(h, 2, buf, sizeof(buf), nullptr);
+            boot2g.destroy(h);
+            int gone = destroyed;
+            boot2g.boot_finished();
+            check(server.requests == before + 1 && destroyed == gone + 1, "a connection the game reused is refreshed once and released once");
+        }
+        {
+            XrpcCache boot2h(api, dir, false);
+            game_call(boot2h, crate_url, "1-5f3a2b1c-abcd", "lz77", crate_a);
+            boot2h.boot_finished();
         }
         {
             XrpcCache boot3(api, dir, false);

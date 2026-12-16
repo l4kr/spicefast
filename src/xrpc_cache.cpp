@@ -310,7 +310,80 @@ std::wstring XrpcCache::path_of(const std::string &key) const {
 
 uint64_t XrpcCache::now() const { return GetTickCount64(); }
 
-void XrpcCache::boot_finished() { booting_ = false; }
+int XrpcCache::boot_finished() {
+    std::vector<Pending> jobs;
+    {
+        std::lock_guard<std::mutex> g(lock_);
+        booting_ = false;
+        jobs.swap(pending_);
+    }
+    int n = static_cast<int>(jobs.size());
+    return start_refresh(std::move(jobs)) ? n : 0;
+}
+
+bool XrpcCache::start_refresh(std::vector<Pending> jobs) {
+    if (jobs.empty()) return false;
+    if (!async_) {
+        refresh(std::move(jobs));
+        return true;
+    }
+    struct Work {
+        XrpcCache *self;
+        std::vector<Pending> jobs;
+    };
+    auto *work = new Work{this, std::move(jobs)};
+    auto run = [](void *arg) -> int {
+        std::unique_ptr<Work> w(static_cast<Work *>(arg));
+        w->self->refresh(std::move(w->jobs));
+        return 0;
+    };
+    if (spawn && spawn(run, work) > 0) return true;
+    for (auto &job : work->jobs) real_.destroy(job.h);
+    delete work;
+    return false;
+}
+
+void XrpcCache::refresh(std::vector<Pending> jobs) {
+    int saved = 0;
+    for (auto &job : jobs) {
+        Session &s = job.s;
+        std::vector<const char *> lines;
+        for (auto &l : s.header_lines) lines.push_back(l.c_str());
+        lines.push_back(nullptr);
+        auto caps = s.header_caps;
+        if (caps.empty())
+            for (auto &hd : s.reply.headers) caps.push_back({hd.name, 0x40});
+        uintptr_t body_cap = s.body_cap;
+        XrpcReply fresh;
+        uint64_t started = now();
+        fresh.request_ret = real_.request(job.h, s.method, s.url.c_str(), lines.data(), s.body.data(), s.body.size());
+        if (fresh.request_ret >= 0) {
+            fresh.status = real_.ctrl(job.h, 2, 0, 0);
+            for (auto &c : caps) {
+                std::vector<char> hbuf(static_cast<size_t>(c.second) + 1);
+                int r = real_.get(job.h, 1, hbuf.data(), c.second, c.first.c_str());
+                size_t keep = r < 0 ? 0 : static_cast<size_t>(r) + 1;
+                if (keep > c.second) keep = static_cast<size_t>(c.second);
+                fresh.headers.push_back({c.first, r, std::string(hbuf.data(), keep)});
+            }
+            std::vector<uint8_t> bbuf(static_cast<size_t>(body_cap) + 1);
+            int r = real_.get(job.h, 2, bbuf.data(), body_cap + 1, nullptr);
+            bool fits = r >= 0 && static_cast<uintptr_t>(r) <= body_cap;
+            fresh.body_ret = fits ? r : -1;
+            if (fits) fresh.body.assign(bbuf.begin(), bbuf.begin() + r);
+            fresh.took_ms = static_cast<uint32_t>(now() - started);
+        }
+        real_.destroy(job.h);
+        Session done;
+        done.key = std::move(s.key);
+        done.reply = std::move(fresh);
+        if (finish(done, false)) {
+            refreshed_++;
+            saved++;
+        }
+    }
+    if (on_refreshed) on_refreshed(saved, static_cast<int>(jobs.size()));
+}
 
 int XrpcCache::request(void *h, uintptr_t method, const char *url, const char *const *headers, const void *body, uintptr_t len) {
     {
@@ -342,6 +415,10 @@ int XrpcCache::request(void *h, uintptr_t method, const char *url, const char *c
                 s.replay = true;
                 s.key = std::move(key);
                 s.reply = std::move(cached);
+                s.method = method;
+                s.url = url;
+                for (const char *const *p = headers; p && *p; ++p) s.header_lines.emplace_back(*p);
+                s.body.assign(static_cast<const uint8_t *>(body), static_cast<const uint8_t *>(body) + static_cast<uint32_t>(len));
             }
             replayed_++;
             return ret;
@@ -383,6 +460,8 @@ int XrpcCache::get(void *h, uintptr_t kind, void *buf, uintptr_t size, const cha
     }
     if (!s || (kind != 1 && kind != 2) || (kind == 1 && !name)) return real_.get(h, kind, buf, size, name);
     if (s->replay) {
+        if (kind == 1) s->header_caps.push_back({name, size});
+        if (kind == 2) s->body_cap = size;
         if (kind == 1) {
             for (auto &hd : s->reply.headers) {
                 if (hd.name != name) continue;
@@ -410,20 +489,28 @@ int XrpcCache::get(void *h, uintptr_t kind, void *buf, uintptr_t size, const cha
 }
 
 void XrpcCache::destroy(void *h) {
+    std::vector<Pending> jobs;
+    bool kept = false;
     {
         std::lock_guard<std::mutex> g(lock_);
         auto it = sessions_.find(h);
         if (it != sessions_.end()) {
-            finish(it->second);
+            if (it->second.replay && it->second.body_cap) {
+                kept = true;
+                (booting_ ? pending_ : jobs).push_back({h, std::move(it->second)});
+            } else {
+                finish(it->second);
+            }
             sessions_.erase(it);
         }
     }
-    real_.destroy(h);
+    if (!kept) real_.destroy(h);
+    start_refresh(std::move(jobs));
 }
 
-void XrpcCache::finish(Session &s) {
-    if (s.replay || s.reply.status != 200 || s.reply.body_ret <= 0 || s.reply.body.empty()) return;
-    if (reply_says_failure(s.reply)) return;
+bool XrpcCache::finish(Session &s, bool async) {
+    if (s.replay || s.reply.status != 200 || s.reply.body_ret <= 0 || s.reply.body.empty()) return false;
+    if (reply_says_failure(s.reply)) return false;
     s.reply.saved_at = unix_now();
     std::string bytes = xrpc_reply_save(s.key, s.reply);
     std::wstring path = path_of(s.key);
@@ -431,8 +518,11 @@ void XrpcCache::finish(Session &s) {
     recorded_++;
     auto write = [dir, path, bytes] {
         CreateDirectoryW(dir.c_str(), nullptr);
-        write_atomic(path, bytes);
+        return write_atomic(path, bytes);
     };
-    if (async_) std::thread(write).detach();
-    else write();
+    if (async && async_) {
+        std::thread(write).detach();
+        return true;
+    }
+    return write();
 }

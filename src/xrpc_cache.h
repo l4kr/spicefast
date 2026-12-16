@@ -46,13 +46,16 @@ public:
     int get(void *h, uintptr_t kind, void *buf, uintptr_t size, const char *name);
     int ctrl(void *h, uintptr_t cmd, uintptr_t a, uintptr_t b);
     void destroy(void *h);
-    void boot_finished();
+    int boot_finished();
     bool booting() const { return booting_; }
     int replayed() const { return replayed_; }
     int recorded() const { return recorded_; }
+    int refreshed() const { return refreshed_; }
     int missed() const { return missed_; }
     uint32_t saved_ms() const { return saved_ms_; }
     void (*on_miss)() = nullptr;
+    void (*on_refreshed)(int saved, int tried) = nullptr;
+    int (*spawn)(int (*fn)(void *), void *arg) = nullptr;
 
 private:
     struct Session {
@@ -60,8 +63,20 @@ private:
         std::string key;
         XrpcReply reply;
         uint64_t started_ms = 0;
+        uintptr_t method = 0;
+        std::string url;
+        std::vector<std::string> header_lines;
+        std::vector<uint8_t> body;
+        uintptr_t body_cap = 0;
+        std::vector<std::pair<std::string, uintptr_t>> header_caps;
     };
-    void finish(Session &s);
+    struct Pending {
+        void *h;
+        Session s;
+    };
+    bool finish(Session &s, bool async = true);
+    void refresh(std::vector<Pending> jobs);
+    bool start_refresh(std::vector<Pending> jobs);
     std::wstring path_of(const std::string &key) const;
     uint64_t now() const;
 
@@ -70,7 +85,8 @@ private:
     bool async_;
     std::mutex lock_;
     std::unordered_map<void *, Session> sessions_;
+    std::vector<Pending> pending_;
     std::atomic<bool> booting_{true};
-    std::atomic<int> replayed_{0}, recorded_{0}, missed_{0};
+    std::atomic<int> replayed_{0}, recorded_{0}, missed_{0}, refreshed_{0};
     std::atomic<uint32_t> saved_ms_{0};
 };

@@ -77,7 +77,7 @@ Boots in ~5–10 s instead of ~55+ s, cutting the monitor check from ~17–80 s 
 | CPU clock calibration | ~0.4 s | Reuses the first boot's calibrated rate after a 20 ms check |
 | Graphics driver | ~0.4 s | Warms up Direct3D 9 in the background |
 | Monitor check | 0–11 s | Measures the display's real refresh and passes the exact rate; paces frames during play when the game doesn't sync |
-| Song clear rates | <0.1 s | Replays the last saved server reply during boot; normal checks after boot refresh it |
+| Song clear rates | <0.1 s | Replays the last saved server reply during boot, then fetches a fresh one after boot for next time |
 | Device and backup check pauses | <0.1 s | Skips fixed pauses between device checks and after the backup data check |
 | Boot files | <0.1 s | Opened ahead of time on several threads |
 | Windows event log scan | <0.1 s | On spice2x before 26-12-07, pre-reads the log in bulk on a spare thread; reused only if unchanged |
