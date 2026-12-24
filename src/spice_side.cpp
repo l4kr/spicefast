@@ -7,6 +7,7 @@
 
 #include "MinHook.h"
 #include "fixes.h"
+#include "memory_room.h"
 #include "spicesdk.h"
 #include "splash_d3d.h"
 #include "thread_snaps.h"
@@ -23,6 +24,7 @@ static LoadWFn loadw_orig;
 static LoadAFn loada_orig;
 
 static ThreadSnaps snaps;
+static LowRoom hook_room;
 
 static HANDLE WINAPI snap_hook(DWORD flags, DWORD pid) {
     if (flags == TH32CS_SNAPTHREAD) {
@@ -230,9 +232,16 @@ void relay_console() {
     if (std_relay_watch()) fb_log(SPICE_SDK_LOG_LEVEL_INFO, "a plugin took over the console; spicefast relays it so the boot never waits on the plugin");
 }
 
+void hold_hook_room() { hook_room.hold(low_room_bytes); }
+
+void release_hook_room() {
+    if (hook_room.release()) fb_log(SPICE_SDK_LOG_LEVEL_MISC, "kept room near the game for spice's hooks");
+}
+
 static void library_loaded(HMODULE m) {
     if (!m) return;
     DWORD err = GetLastError();
+    if (m == find_game_dll().module) release_hook_room();
     relay_console();
     install_tsc();
     splash_d3d_arm();

@@ -7,6 +7,7 @@
 
 #include "../src/avslz.h"
 #include "../src/lzprefetch.h"
+#include "../src/memory_room.h"
 
 static int failures = 0;
 
@@ -151,6 +152,17 @@ int main() {
     pre.start();
     for (int i = 0; i < 20000 && pre.stats().decoded < blobs.size(); i++) Sleep(1);
     check(pre.stats().decoded == blobs.size(), "workers decode every queued blob");
+
+    {
+        LzPrefetch one(1, 64ull << 20);
+        const Blob &b = blobs[5];
+        one.add(b.comp.data(), uint32_t(b.comp.size()), uint32_t(b.raw.size()), 0);
+        one.start();
+        for (int i = 0; i < 20000 && one.stats().decoded < 1; i++) Sleep(1);
+        auto *e = one.bind(b.comp.data(), uint32_t(b.comp.size()), uint32_t(b.raw.size()));
+        check(e && one.wait_ready(e) && uintptr_t(e->out) >= high_memory_start, "decoded textures stay far above the game's DLLs");
+        if (e) one.release(e, false);
+    }
 
     for (uint32_t band : {63400u, 65272u, 4096u, 1500u, 1u << 22}) {
         {

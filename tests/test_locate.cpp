@@ -282,6 +282,7 @@ int main(int argc, char **argv) {
         {"background wave data", {0x543150}},
         {"wave atexit", {0x7C4C10}},
         {"sdvx boot frame cap", {0x5B5000}},
+        {"internet clock wait", {0x33D30}},
     };
     for (auto &w : want) {
         char msg[128];

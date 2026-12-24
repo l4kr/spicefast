@@ -11,6 +11,7 @@
 #include "fixes.h"
 #include "kbin.h"
 #include "lzprefetch.h"
+#include "memory_room.h"
 #include "spicesdk.h"
 
 using IfsLoadFn = void(__fastcall *)(void *loader, void *request);
@@ -119,7 +120,7 @@ static const uint8_t *map_file(const std::wstring &path, size_t &size) {
     if (GetFileSizeEx(f, &sz) && sz.QuadPart > 36) {
         HANDLE m = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (m) {
-            view = static_cast<const uint8_t *>(MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0));
+            view = map_high(m, size_t(sz.QuadPart));
             CloseHandle(m);
         }
     }

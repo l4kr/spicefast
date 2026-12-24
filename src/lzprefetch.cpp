@@ -1,5 +1,7 @@
 #include "lzprefetch.h"
 
+#include "memory_room.h"
+
 #include <windows.h>
 
 #include <chrono>
@@ -85,7 +87,7 @@ void LzPrefetch::stop() {
     for (auto &e : entries_) {
         if (!e.taken) {
             if (e.out) {
-                std::free(e.out);
+                free_high(e.out, e.dec_len);
                 e.out = nullptr;
                 outstanding_ -= e.dec_len;
             }
@@ -118,7 +120,7 @@ void LzPrefetch::work() {
             e->state = DECODING;
             outstanding_ += e->dec_len;
         }
-        auto out = static_cast<uint8_t *>(std::malloc(e->dec_len));
+        auto out = alloc_high(e->dec_len);
         bool ok = false;
         uint32_t trailing = 0;
         if (out) {
@@ -139,7 +141,7 @@ void LzPrefetch::work() {
                 e->state = READY;
                 stats_.decoded++;
             } else {
-                std::free(out);
+                free_high(out, e->dec_len);
                 outstanding_ -= e->dec_len;
                 e->state = GONE;
             }
@@ -150,7 +152,7 @@ void LzPrefetch::work() {
 
 void LzPrefetch::drop(Entry *e) {
     if (e->out) {
-        std::free(e->out);
+        free_high(e->out, e->dec_len);
         e->out = nullptr;
         outstanding_ -= e->dec_len;
     }

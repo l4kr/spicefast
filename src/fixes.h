@@ -51,6 +51,8 @@ extern bool g_dry_run;
 extern std::vector<std::pair<std::string, const void *>> g_planned;
 void install();
 void install_spice_side();
+void hold_hook_room();
+void release_hook_room();
 void install_late_hook();
 void relay_console();
 void sound_boot_finished();

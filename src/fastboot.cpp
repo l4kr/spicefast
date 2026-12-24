@@ -316,6 +316,7 @@ void install() {
         return;
     }
     set_current_game(found.kind);
+    if (!g_dry_run) release_hook_room();
     Module game = load_module(found.dll);
     fb_log(SPICE_SDK_LOG_LEVEL_INFO, "game %ls (%ls)", found.dll, found.model);
     if (!g_dry_run && found.kind == GameKind::Gitadora && !fb_off("d3d")) {
@@ -475,6 +476,7 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
         folder = folder.substr(0, folder.find_last_of(L"\\/") == std::wstring::npos ? 0 : folder.find_last_of(L"\\/"));
         GameDll loaded = find_game_dll();
         set_current_game(loaded.module ? loaded.kind : game_in_folder(folder));
+        if (!loaded.module && current_game() != GameKind::Unknown) hold_hook_room();
         if (current_game() == GameKind::Gitadora) {
             if (!fb_off("tsc")) start_tsc_early();
             if (!fb_off("files")) gd_afp_early();

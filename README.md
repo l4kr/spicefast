@@ -51,6 +51,7 @@ Boots in ~5 s instead of ~75 s, while server and startup checks still run.
 | Hook setup | ~2.4 s | Lists only this process's threads when hooking; indexes patch targets in one pass |
 | CPU clock calibration | 0.5 s | Reuses the first boot's calibrated rate after a 20 ms check |
 | avs memory copies | ~0.4 s | Replaces avs's byte-by-byte copy loop with CRT memcpy |
+| Time server sync | up to ~70 s | Waits at most 1 s, then boots on the PC clock while sync continues in the background |
 | Input device names | 0.06 s, up to 9 s | Reuses input device names cached from the last boot |
 | Audio decoding | — | Faster drop-in decoder with byte-identical output |
 

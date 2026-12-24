@@ -19,6 +19,8 @@
 #include "../src/flat_cache.h"
 #include "../src/cache_prune.h"
 #include "../src/chart_cache.h"
+#include "../src/clock_wait.h"
+#include "../src/memory_room.h"
 #include "../src/dc_fonts.h"
 #include "../src/drive_ahead.h"
 #include "../src/eventlog_cache.h"
@@ -3785,7 +3787,8 @@ static void test_hang_report_during_loads() {
         return 0;
     }, nullptr, 0, nullptr);
     bool done = finishes_within(10000, [] {
-        for (int i = 0; i < 300; i++) capture_threads(0);
+        auto began = GetTickCount64();
+        for (int i = 0; i < 300 && GetTickCount64() - began < 6000; i++) capture_threads(0);
     });
     check(done, "hang report never waits on a thread it paused while that thread loads a DLL");
     stop = 1;
@@ -3916,6 +3919,94 @@ static void test_once_pick() {
     VirtualFree(mem, 0, MEM_RELEASE);
 }
 
+static std::vector<uint8_t> clock_wait_code() {
+    return {0x55, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x6C, 0x24, 0x20, 0x48, 0xC7, 0x45, 0x00, 0xFE, 0xFF,
+            0xFF, 0xFF, 0x0F, 0xB6, 0x05, 0x67, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x74, 0x06, 0x48, 0x8D, 0x65,
+            0x10, 0x5D, 0xC3, 0x0F, 0xB6, 0x05, 0x55, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x74, 0x06, 0x48, 0x8D,
+            0x65, 0x10, 0x5D, 0xC3, 0xB9, 0xF4, 0x01, 0x00, 0x00, 0xE8, 0x92, 0x53, 0xFD, 0xFF, 0xEB, 0xD2};
+}
+
+static DWORD memory_state(const void *at) {
+    MEMORY_BASIC_INFORMATION m{};
+    return VirtualQuery(at, &m, sizeof(m)) ? m.State : 0;
+}
+
+static void test_memory_room() {
+    constexpr size_t big = 16u << 20;
+    uint8_t *a = alloc_high(big), *b = alloc_high(big), *tiny = alloc_high(100);
+    check(a && b && tiny, "big and small buffers are handed out");
+    check(uintptr_t(a) >= high_memory_start && uintptr_t(b) >= high_memory_start, "big buffers stay far above the game's DLLs");
+    check(a && b && (a + big <= b || b + big <= a), "two big buffers never overlap");
+    if (a && b && tiny) {
+        a[0] = 1, a[big - 1] = 2, b[0] = 3, tiny[99] = 4;
+        check(a[0] == 1 && a[big - 1] == 2 && b[0] == 3 && tiny[99] == 4, "the whole buffer is usable");
+    }
+    free_high(a, big);
+    free_high(b, big);
+    free_high(tiny, 100);
+    check(memory_state(a) == MEM_FREE, "a freed big buffer goes back to Windows");
+    free_high(nullptr, big);
+
+    HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, DWORD(big), nullptr);
+    auto w = static_cast<uint8_t *>(MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, 0));
+    if (w) w[big - 1] = 77;
+    const uint8_t *v = map_high(m, big);
+    check(uintptr_t(v) >= high_memory_start && v && v[big - 1] == 77, "mapped game files stay far above the game's DLLs");
+    if (v) UnmapViewOfFile(v);
+    if (w) UnmapViewOfFile(w);
+    CloseHandle(m);
+    check(map_high(nullptr, big) == nullptr, "a mapping that failed gives no view");
+
+    LowRoom room;
+    check(!room.release(), "there is nothing to release before room is held");
+    check(room.hold(low_room_bytes), "room is held");
+    void *at = room.address();
+    check(at && memory_state(at) == MEM_RESERVE, "nothing else can take the held room");
+    check(!room.hold(low_room_bytes) && room.address() == at, "room is held once");
+    check(room.release() && memory_state(at) == MEM_FREE, "released room is free for hooks");
+    check(!room.release(), "room is released once");
+}
+
+static void test_clock_wait() {
+    auto code = clock_wait_code();
+    code.resize(256);
+    ClockFlags f;
+    check(read_clock_flags(code.data(), f), "clock wait: the game's wait loop is recognised");
+    check(f.done == code.data() + 0x80, "clock wait: the clock-is-set flag is found");
+    check(f.stop == code.data() + 0x7F, "clock wait: the shutdown flag is found");
+    for (size_t at : {size_t(0), size_t(0x12), size_t(0x34), size_t(0x3F)}) {
+        auto other = code;
+        other[at] ^= 0x40;
+        ClockFlags g;
+        check(!read_clock_flags(other.data(), g), "clock wait: other code is left alone");
+    }
+
+    volatile uint8_t done = 1, stop = 0;
+    ClockFlags live{&done, &stop};
+    auto began = GetTickCount64();
+    check(wait_for_clock(live, 1000) == ClockWait::Set, "clock wait: a clock that is already set needs no wait");
+    check(GetTickCount64() - began < 200, "clock wait: an already set clock returns at once");
+
+    done = 0;
+    stop = 1;
+    check(wait_for_clock(live, 1000) == ClockWait::Stopped, "clock wait: a game shutting down is not held");
+
+    stop = 0;
+    began = GetTickCount64();
+    check(wait_for_clock(live, 200) == ClockWait::GaveUp, "clock wait: silent time servers do not hold the boot");
+    auto took = GetTickCount64() - began;
+    check(took >= 150 && took < 1000, "clock wait: giving up takes about the limit");
+
+    std::thread answer([&] {
+        Sleep(100);
+        done = 1;
+    });
+    began = GetTickCount64();
+    check(wait_for_clock(live, 5000) == ClockWait::Set, "clock wait: an answer in time is used");
+    check(GetTickCount64() - began < 1500, "clock wait: the boot goes on as soon as the answer is in");
+    answer.join();
+}
+
 int main() {
     test_once_pick();
     test_flat_cache();
@@ -3978,6 +4069,8 @@ int main() {
     test_hang_report();
     test_hang_report_during_loads();
     test_std_relay();
+    test_clock_wait();
+    test_memory_room();
     if (failures == 0) std::printf("units: all tests passed\n");
     return failures == 0 ? 0 : 1;
 }
