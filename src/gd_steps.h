@@ -3,7 +3,15 @@
 #include <cstdint>
 #include <vector>
 
+struct GdLimiter {
+    const uint8_t *clock = nullptr;
+    const uint8_t *cap = nullptr;
+    const uint8_t *present = nullptr;
+};
+
 constexpr size_t gd_no_table = size_t(-1);
+GdLimiter gd_frame_limiter(const uint8_t *text, size_t size);
+const uint8_t *gd_foreign_pacer(const uint8_t *cap);
 size_t gd_step_table(const std::vector<int> &ids);
 size_t gd_title_step(const std::vector<int> &ids);
 size_t gd_scene_table(const std::vector<int> &ids);

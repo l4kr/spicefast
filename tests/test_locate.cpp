@@ -148,7 +148,8 @@ static const std::map<std::string, std::set<uintptr_t>> gd_want = {
     {"backup RAM notice watch", {0x225790}},
     {"boot path exits", {0x231520, 0x2316d0, 0x2320a0, 0x232d10, 0x2330e0, 0x243340, 0x243850, 0x243c70, 0x24af90, 0x24dd50, 0x24fb60, 0x2513c0, 0x253300, 0x2589c0, 0x259800, 0x25a670, 0x25ac40, 0x25af30, 0x25eb30, 0x261220, 0x261ee0, 0x2623f0, 0x1e4370, 0x1e4b00, 0x1e5240}},
     {"boot frame cap", {0x420360}},
-    {"boot frame delay", {0x1a3a0e, 0x1489c3, 0x1c9413}},
+    {"boot frame delay", {0x1489c3, 0x1c9413}},
+    {"boot frame clock", {0x1a39f1}},
     {"boot yield", {0x1489d2, 0x1c9422}},
     {"boot error", {0x1a5b40}},
     {"error screen", {0x1a61c0}},
@@ -180,8 +181,40 @@ static const std::map<std::string, std::set<uintptr_t>> gd_want = {
     {"avs memcpy", {0x800a0}},
 };
 
-static int gd_main(const char *dir) {
+struct Claim {
+    uintptr_t at;
+    size_t len;
+    const char *what;
+};
+
+static const Claim handsync_claims[] = {
+    {0x271cd0, 16, "Hand Sync's neck check"},
+    {0x4414a0, 16, "Hand Sync's pick check"},
+    {0x2744e0, 16, "Hand Sync's judgment"},
+    {0x275190, 24, "Hand Sync's play loop"},
+    {0x2ea860, 24, "Hand Sync's options load"},
+    {0x2efc60, 16, "Hand Sync's second options load"},
+    {0x2ea030, 24, "Hand Sync's options start"},
+    {0x2eab00, 16, "Hand Sync's options save"},
+    {0x2ef1b0, 16, "Hand Sync's slider"},
+    {0x1a39fe, 22, "the 120 Hz mod's frame limiter"},
+    {0x57c3c, 8, "the 120 Hz mod's refresh rate"},
+    {0x286ec0, 16, "the 120 Hz mod's song clock"},
+    {0x2d46e0, 14, "the 120 Hz mod's countdown"},
+    {0x2b5760, 17, "the 120 Hz mod's song screen"},
+};
+
+static void hz120_first() {
+    uint8_t block[22] = {0x48, 0x89, 0xC1, 0x48, 0xB8, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF, 0xD0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+    auto at = reinterpret_cast<uint8_t *>(GetModuleHandleW(L"gdxg.dll")) + 0x1a39fe;
+    DWORD old;
+    check(VirtualProtect(at, sizeof(block), PAGE_EXECUTE_READWRITE, &old) != 0, "the frame limiter can be replaced");
+    std::memcpy(at, block, sizeof(block));
+}
+
+static int gd_main(const char *dir, bool modded) {
     if (!map_all(dir, {"avs2-core.dll", "avs2-ea3.dll", "libaio.dll", "libaio-iob.dll", "win10actlog.dll", "gdxg.dll"})) return 2;
+    if (modded) hz120_first();
     g_dry_run = true;
     install();
     check(current_game() == GameKind::Gitadora, "the Gitadora game DLL is detected");
@@ -197,6 +230,15 @@ static int gd_main(const char *dir) {
         char msg[160];
         std::snprintf(msg, sizeof(msg), "%s is a Gitadora fix", g.first.c_str());
         check(gd_want.count(g.first) == 1, msg);
+    }
+    for (auto &p : g_planned) {
+        uintptr_t r = 0;
+        if (module_of(p.second, r) != "gdxg.dll") continue;
+        for (auto &c : handsync_claims) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "%s at %llx leaves %s alone", p.first.c_str(), (unsigned long long)r, c.what);
+            check(r + 14 <= c.at || r >= c.at + c.len || (p.first == "boot frame clock" && r + 6 <= c.at), msg);
+        }
     }
     for (auto &w : gd_want) {
         char msg[160];
@@ -215,7 +257,7 @@ static int gd_main(const char *dir) {
         check(!list.empty() && std::strcmp(list.back().name, fix_gdboot().name) == 0, "a boot fix that gives up still stops every boot-time fix it finishes");
     }
     check(fontprep_discovered(load_module(L"gdxg.dll"), parent_of(dir)) == 13, "on a first boot Gitadora gets all 13 font files ready that the game registers");
-    if (failures == 0) std::printf("locate gitadora: all tests passed\n");
+    if (failures == 0) std::printf("locate gitadora%s: all tests passed\n", modded ? " with the 120 Hz mod loaded first" : "");
     return failures == 0 ? 0 : 1;
 }
 
@@ -228,7 +270,7 @@ int main(int argc, char **argv) {
     std::snprintf(probe, sizeof(probe), "%s\\bm2dx.dll", argv[1]);
     if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) return iidx_main(argv[1]);
     std::snprintf(probe, sizeof(probe), "%s\\gdxg.dll", argv[1]);
-    if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) return gd_main(argv[1]);
+    if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) return gd_main(argv[1], argc > 2 && std::strcmp(argv[2], "hz120") == 0);
     char path[MAX_PATH];
     for (const char *name : {"avs2-core.dll", "libaio.dll", "libaio-iob.dll", "soundvoltex.dll"}) {
         std::snprintf(path, sizeof(path), "%s\\%s", argv[1], name);

@@ -907,6 +907,40 @@ static void test_gd_steps() {
     check(gd_bank_pause(true, false, false), "with nothing to read the sound loader still rests while booting");
 }
 
+static void test_gd_frame_limiter() {
+    const std::vector<uint8_t> head = {0xFF, 0x15, 0x89, 0x15, 0x3E, 0x00, 0x48, 0x2B, 0x05, 0xBA, 0x33, 0xBF, 0x14};
+    const std::vector<uint8_t> stock = {0x48, 0x83, 0xF8, 0x0E, 0x73, 0x10, 0xB9, 0x0E, 0x00, 0x00, 0x00, 0x48, 0x2B, 0xC8, 0x74, 0x06, 0xFF, 0x15, 0xC4, 0x14, 0x3E, 0x00};
+    const std::vector<uint8_t> taken = {0x48, 0x89, 0xC1, 0x48, 0xB8, 0x30, 0x11, 0x00, 0x80, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xD0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+    const std::vector<uint8_t> tail = {0xE8, 0x47, 0xC9, 0x27, 0x00, 0xFF, 0x15, 0x61, 0x15, 0x3E, 0x00, 0x48, 0x89, 0x05, 0x92, 0x33, 0xBF, 0x14};
+    auto code = [&](const std::vector<uint8_t> &cap) {
+        std::vector<uint8_t> out(64, 0xCC);
+        for (auto part : {&head, &cap, &tail}) out.insert(out.end(), part->begin(), part->end());
+        out.resize(256, 0xCC);
+        return out;
+    };
+    auto plain = code(stock), other = code(taken);
+    auto a = gd_frame_limiter(plain.data(), plain.size()), b = gd_frame_limiter(other.data(), other.size());
+    check(a.clock == plain.data() + 64 && a.cap == a.clock + 13 && a.present == a.cap + 22, "the game's own frame limiter is found");
+    check(b.clock == other.data() + 64 && b.cap == b.clock + 13 && b.present == b.cap + 22, "a frame limiter another mod already replaced is still found");
+    auto faster = stock;
+    faster[3] = faster[7] = 6;
+    auto edited = code(faster);
+    check(gd_frame_limiter(edited.data(), edited.size()).clock == edited.data() + 64, "a frame limiter with a changed frame time is still found");
+    auto stranger = plain;
+    stranger[64 + 13 + 22 + 5 + 2] ^= 1;
+    check(!gd_frame_limiter(stranger.data(), stranger.size()).clock, "code that reads two different clocks is not the frame limiter");
+    auto twice = plain;
+    twice.insert(twice.end(), plain.begin(), plain.end());
+    check(!gd_frame_limiter(twice.data(), twice.size()).clock, "two candidate frame limiters are refused");
+    check(!gd_foreign_pacer(a.cap), "the game's own frame limiter needs no bypass");
+    check(!gd_foreign_pacer(gd_frame_limiter(edited.data(), edited.size()).cap), "a changed frame time needs no bypass");
+    check(gd_foreign_pacer(b.cap) == b.cap + 5, "the pacing function a 120 Hz mod calls each frame is found");
+    auto half = taken;
+    half[21] = 0x00;
+    auto writing = code(half);
+    check(!gd_foreign_pacer(writing.data() + 64 + 13), "a limiter that is still being replaced is left alone");
+}
+
 static void test_gd_read_ahead() {
     const std::wstring root = L"C:\\Games\\Guitar";
     const uint64_t mb = 1 << 20;
@@ -4042,6 +4076,7 @@ int main() {
     test_game_kind();
     test_ip_table();
     test_gd_steps();
+    test_gd_frame_limiter();
     test_gd_pack();
     test_gd_lzss();
     test_gd_lzss_tokens();

@@ -27,6 +27,7 @@ using Step = uint64_t(__fastcall *)(void *, uint64_t, uint64_t, uint64_t);
 using Delay = void(__fastcall *)(uint64_t);
 using Present = uint64_t(__fastcall *)();
 using Raise = uint64_t(__fastcall *)(uint64_t, uint64_t, uint64_t, uint64_t);
+using Clock = uint64_t(__fastcall *)();
 
 constexpr int stepped = 13, exits = 48;
 Step update_orig[stepped];
@@ -46,6 +47,10 @@ Present present_orig = nullptr;
 Raise raise_orig = nullptr;
 Raise screen_orig = nullptr;
 void **delay_slot = nullptr;
+void **clock_slot = nullptr;
+const uint8_t *frame_cap = nullptr;
+Delay foreign_pacer = nullptr;
+int foreign_seen = 0;
 bool fast_steps = true;
 bool fast_title = true;
 
@@ -143,6 +148,26 @@ const volatile int32_t *find_title_wipe(const Module &game, const volatile int32
     return reinterpret_cast<const volatile int32_t *>(state);
 }
 
+uint64_t __fastcall frame_clock() {
+    if (booting && fast_steps) return uint64_t(INT64_MAX);
+    return reinterpret_cast<Clock>(*clock_slot)();
+}
+
+void __fastcall paced(uint64_t elapsed) {
+    if (booting && fast_steps) return;
+    foreign_pacer(elapsed);
+}
+
+void bypass_foreign_pacer() {
+    if (foreign_pacer) return;
+    auto at = gd_foreign_pacer(frame_cap);
+    if (!at || ++foreign_seen < 3) return;
+    std::memcpy(&foreign_pacer, at, sizeof(foreign_pacer));
+    auto mine = &paced;
+    if (patch_bytes("boot frame pacing", at, &mine, sizeof(mine)))
+        fb_log(SPICE_SDK_LOG_LEVEL_INFO, "another mod paces the frames; it takes over once the game has booted");
+}
+
 uint64_t __fastcall present() {
     gd_glyph_service();
     if (booting && splash_closed_early()) {
@@ -155,6 +180,7 @@ uint64_t __fastcall present() {
     }
     if (booting && gd_boot_overdue(fb_uptime())) end_boot("still booting after two minutes");
     if (booting && fast_steps) {
+        bypass_foreign_pacer();
         int64_t t = now();
         if (!gd_present_due(t, last_present, freq.QuadPart)) return 0;
         last_present = t;
@@ -350,24 +376,24 @@ void give_up() {
 }
 
 bool lift_frame_cap(const Module &game) {
-    Pattern frame, boot;
-    parse_pattern("48 83 F8 0E 73 10 B9 0E 00 00 00 48 2B C8 74 06 FF 15 ?? ?? ?? ?? E8", frame);
+    Pattern boot;
     parse_pattern("B9 04 00 00 00 FF 15 ?? ?? ?? ?? 0F 1F 80 00 00 00 00 F3 90 FF 15 ?? ?? ?? ?? 85 C0 75 F4 E8", boot);
-    auto f = find_unique(game.text, game.text_size, frame);
+    auto limiter = gd_frame_limiter(game.text, game.text_size);
     auto loops = find_all(game.text, game.text_size, boot);
-    if (!f || loops.empty() || loops.size() > 4) return patch_bytes("boot frame delay", nullptr, nullptr, 0);
-    std::vector<const uint8_t *> sites = {f + 16};
-    for (auto b : loops) sites.push_back(b + 5);
-    auto slot = rel32_target(sites[0], 2, 6);
-    auto target = rel32_target(f + 22, 1, 5);
+    if (!limiter.clock || loops.empty() || loops.size() > 4) return patch_bytes("boot frame delay", nullptr, nullptr, 0);
+    auto slot = rel32_target(loops[0] + 5, 2, 6);
+    auto target = rel32_target(limiter.present, 1, 5);
     for (auto b : loops)
         if (rel32_target(b + 5, 2, 6) != slot || rel32_target(b + 30, 1, 5) != target) return patch_bytes("boot frame delay", nullptr, nullptr, 0);
     if (!is_entry(target)) return patch_bytes("boot frame delay", nullptr, nullptr, 0);
-    if (!in_rdata(game, slot, 8)) return patch_bytes("boot frame delay", nullptr, nullptr, 0);
+    auto clock = rel32_target(limiter.clock, 2, 6);
+    if (!in_rdata(game, slot, 8) || !in_rdata(game, clock, 8)) return patch_bytes("boot frame delay", nullptr, nullptr, 0);
     delay_slot = reinterpret_cast<void **>(const_cast<uint8_t *>(slot));
+    clock_slot = reinterpret_cast<void **>(const_cast<uint8_t *>(clock));
+    frame_cap = limiter.cap;
     if (!hook("boot frame cap", target, reinterpret_cast<void *>(&present), reinterpret_cast<void **>(&present_orig))) return false;
-    bool ok = true;
-    for (auto site : sites) ok &= redirect_call6("boot frame delay", site, reinterpret_cast<const void *>(&delay));
+    bool ok = redirect_call6("boot frame clock", limiter.clock, reinterpret_cast<const void *>(&frame_clock));
+    for (auto b : loops) ok &= redirect_call6("boot frame delay", b + 5, reinterpret_cast<const void *>(&delay));
     void **switch_slot = find_iat_slot(game, "KERNEL32.dll", "SwitchToThread");
     for (auto b : loops)
         if (switch_slot && rel32_target(b + 20, 2, 6) == reinterpret_cast<const uint8_t *>(switch_slot)) redirect_call6("boot yield", b + 20, reinterpret_cast<const void *>(&yield));

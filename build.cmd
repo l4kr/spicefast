@@ -30,6 +30,7 @@ cl %F% /Isrc /Ivendor\minhook\include /Ivendor\sdk tests\test_locate.cpp %SRC% %
 if defined G out\test_locate.exe "%G%\modules" || exit /b 1
 if defined I out\test_locate.exe "%I%\modules" || exit /b 1
 if defined D out\test_locate.exe "%D%\modules" || exit /b 1
+if defined D out\test_locate.exe "%D%\modules" hz120 || exit /b 1
 cl %F% /Isrc /Ivendor\minhook\include /Ivendor\sdk tests\test_actlog.cpp %SRC% %MH% /Fe:out\test_actlog.exe /link %L% || exit /b 1
 if defined D out\test_actlog.exe "%D%\modules" || exit /b 1
 cl %F% /LD tests\stub_game.cpp /Fe:out\soundvoltex.dll || exit /b 1

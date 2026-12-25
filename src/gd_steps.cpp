@@ -1,5 +1,10 @@
 #include "gd_steps.h"
 
+#include <cstring>
+#include <string>
+
+#include "scan.h"
+
 namespace {
 
 constexpr int boot_first = 10, boot_last = 18, title_first = 20, title_id = 24;
@@ -69,3 +74,27 @@ bool gd_boot_overdue(double uptime) { return uptime > 120.0; }
 bool gd_test_gate(int id) { return id == title_id - 3; }
 
 bool gd_bank_pause(bool booting, bool read_chunk, bool passed_finished) { return !booting || (!read_chunk && !passed_finished); }
+
+GdLimiter gd_frame_limiter(const uint8_t *text, size_t size) {
+    constexpr size_t cap = 13, present = cap + 22, again = present + 5;
+    Pattern p;
+    std::string any;
+    for (size_t i = cap; i < present; i++) any += "?? ";
+    parse_pattern("FF 15 ?? ?? ?? ?? 48 2B 05 ?? ?? ?? ?? " + any + "E8 ?? ?? ?? ?? FF 15 ?? ?? ?? ?? 48 89 05", p);
+    GdLimiter found;
+    for (auto at : find_all(text, size, p)) {
+        if (size_t(at - text) + again + 13 > size) continue;
+        if (rel32_target(at, 2, 6) != rel32_target(at + again, 2, 6)) continue;
+        if (rel32_target(at + 6, 3, 7) != rel32_target(at + again + 6, 3, 7)) continue;
+        if (found.clock) return {};
+        found = {at, at + cap, at + present};
+    }
+    return found;
+}
+
+const uint8_t *gd_foreign_pacer(const uint8_t *cap) {
+    static const uint8_t load[5] = {0x48, 0x89, 0xC1, 0x48, 0xB8};
+    static const uint8_t call[9] = {0xFF, 0xD0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+    if (!cap || std::memcmp(cap, load, sizeof(load)) != 0 || std::memcmp(cap + 13, call, sizeof(call)) != 0) return nullptr;
+    return cap + 5;
+}

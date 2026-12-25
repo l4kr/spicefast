@@ -13,7 +13,7 @@ Use **spice2x 26-12-07 or newer** for best performance.
    The plain Inject DLL Hooks field loads too late and gives only part of the speedup.
 3. Launch spice as usual.
 
-**Dora the Explorer:** enable `-nicspoof offline` and `-icmphook` in spice to pass its network checks; spicefast prevents the 5-1506 IP error that normally happens with `-nicspoof`.
+**Dora the Explorer:** enable `-nicspoof offline` and `-icmphook` in spice to pass its network checks; spicefast prevents the 5-1506 IP error that normally happens with `-nicspoof`. You can also use the Hand Sync (`handsync.dll`, guitar only) and 120 Hz (`hz120.dll`) mods: add them to Inject DLL Hooks (`-k`) and keep spicefast in Inject EARLY DLL Hooks (`-z`).
 
 On first launch, spicefast caches data to `%LOCALAPPDATA%\spicefast`.
 
