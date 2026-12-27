@@ -16,6 +16,7 @@ struct PresentObserver {
 
 void splash_d3d_arm();
 void splash_d3d_warm_driver();
+bool splash_d3d_finish_warm_up(DWORD limit_ms);
 void splash_d3d_throttle_present(bool on);
 bool splash_d3d_warm_holding();
 void splash_d3d_shrink_large(bool on);

@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -12,6 +13,8 @@
 #include "splash_d3d.h"
 #include "thread_snaps.h"
 #include "std_relay.h"
+
+double fb_uptime();
 
 using SnapFn = HANDLE(WINAPI *)(DWORD, DWORD);
 using ThreadIterFn = BOOL(WINAPI *)(HANDLE, LPTHREADENTRY32);
@@ -238,6 +241,14 @@ void release_hook_room() {
     if (hook_room.release()) fb_log(SPICE_SDK_LOG_LEVEL_MISC, "kept room near the game for spice's hooks");
 }
 
+static void finish_warm_up() {
+    static std::atomic<bool> finished{false};
+    if (finished.exchange(true)) return;
+    double start = fb_uptime();
+    if (splash_d3d_finish_warm_up(3000)) fb_log(SPICE_SDK_LOG_LEVEL_MISC, "graphics driver warm-up finished before spice's hooks, waited %.2fs", fb_uptime() - start);
+    else fb_log(SPICE_SDK_LOG_LEVEL_WARNING, "graphics driver warm-up still running after 3 s; carrying on without it");
+}
+
 static void library_loaded(HMODULE m) {
     if (!m) return;
     DWORD err = GetLastError();
@@ -245,7 +256,10 @@ static void library_loaded(HMODULE m) {
     relay_console();
     install_tsc();
     splash_d3d_arm();
-    if (!fb_off("d3d") && (current_game() == GameKind::Vortex || current_game() == GameKind::Iidx) && GetModuleHandleW(L"d3d9.dll")) splash_d3d_warm_driver();
+    if (current_game() == GameKind::Vortex || current_game() == GameKind::Iidx) {
+        if (find_game_dll().module) finish_warm_up();
+        else if (!fb_off("d3d") && GetModuleHandleW(L"d3d9.dll")) splash_d3d_warm_driver();
+    }
     SetLastError(err);
     game_loaded(m);
 }

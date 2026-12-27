@@ -44,4 +44,6 @@ out\test_d3d_gitadora.exe || exit /b 1
 cl %F% /Isrc /Ivendor\minhook\include /Ivendor\sdk tests\test_d3d_warm.cpp src\splash_d3d.cpp src\splash_paint.cpp src\art_place.cpp src\splash_layout.cpp %MH% /Fe:out\test_d3d_warm.exe /link d3d9.lib user32.lib gdi32.lib || exit /b 1
 out\test_d3d_warm.exe || exit /b 1
 out\test_d3d_warm.exe closed || exit /b 1
+out\test_d3d_warm.exe hooks || exit /b 1
+out\test_d3d_warm.exe late || exit /b 1
 exit /b 0

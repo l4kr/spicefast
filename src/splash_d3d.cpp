@@ -629,6 +629,8 @@ static thread_local bool warming = false;
 static std::atomic<bool> warm_started{false}, warm_held{false};
 static std::atomic<HANDLE> warm_done{nullptr};
 static std::atomic<HANDLE> warm_created{nullptr};
+static std::mutex warm_gate;
+static bool warm_barred = false;
 
 static void warm_creation_over() {
     if (HANDLE c = warm_created.load()) SetEvent(c);
@@ -789,7 +791,8 @@ void splash_d3d_warm_driver() {
         return;
     }
     void *create = create_ex_orig ? reinterpret_cast<void *>(create_ex_orig) : reinterpret_cast<void *>(GetProcAddress(d3d9, "Direct3DCreate9Ex"));
-    if (!create || done || warm_started.exchange(true)) return;
+    std::lock_guard<std::mutex> g(warm_gate);
+    if (!create || done || warm_barred || warm_started.exchange(true)) return;
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE created = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!done || !created) {
@@ -801,6 +804,15 @@ void splash_d3d_warm_driver() {
     warm_done = done;
     if (HANDLE t = CreateThread(nullptr, 0, warm_driver, create, 0, nullptr)) CloseHandle(t);
     else warm_creation_over();
+}
+
+bool splash_d3d_finish_warm_up(DWORD limit_ms) {
+    {
+        std::lock_guard<std::mutex> g(warm_gate);
+        warm_barred = true;
+    }
+    HANDLE c = warm_created.load();
+    return !c || WaitForSingleObject(c, limit_ms) == WAIT_OBJECT_0;
 }
 
 void splash_d3d_arm() {
