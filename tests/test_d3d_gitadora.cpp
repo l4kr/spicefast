@@ -142,6 +142,7 @@ int main() {
     check(main_pixel(dev, W - 2, 2) == art && main_pixel(dev, 1, H / 2) == art, "the scaled-up loading screen fills the whole 4K screen");
     check(!splash_d3d_covering(1), "the touch screen is not counted as covered before the game draws it");
 
+    splash_d3d_show(0.5, 255, L"");
     if (touch) touch_frame(dev, touch);
     check(touch && chain_pixel(dev, touch, SW / 2, SH / 2) == touch_art, "frames the game draws on the touch screen stay covered by the loading screen");
     check(splash_d3d_covering(1), "once drawn, the touch screen counts as covered so the separate loading window can go");
