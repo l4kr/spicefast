@@ -2688,7 +2688,10 @@ static void test_glyph_outline_single_call() {
     check(all_ok, "single GetGlyphOutline call matches two-call cacheability and stored byte count across all formats");
 }
 
-static int sdk_scan(HKEY clsids, const std::string &clsid, std::string &found) {
+static int sdk_scan(const std::string &clsid, std::string &found) {
+    HKEY clsids = nullptr;
+    if (RegOpenKeyA(HKEY_CLASSES_ROOT, "clsid", &clsids) != ERROR_SUCCESS) return asio_unsure;
+    int result = asio_missing;
     std::string want = clsid;
     CharLowerBuffA(want.data(), DWORD(want.size()));
     char name[512];
@@ -2696,10 +2699,12 @@ static int sdk_scan(HKEY clsids, const std::string &clsid, std::string &found) {
         CharLowerBuffA(name, DWORD(std::strlen(name)));
         if (want == name) {
             found = name;
-            return asio_found;
+            result = asio_found;
+            break;
         }
     }
-    return asio_missing;
+    RegCloseKey(clsids);
+    return result;
 }
 
 static void test_asio_lookup() {
@@ -2717,7 +2722,7 @@ static void test_asio_lookup() {
     CharLowerBuffA(lower.data(), DWORD(lower.size()));
     for (const std::string &clsid : {std::string(first), std::string(last), upper, lower, std::string("{A80362FF-CE76-4DD9-874A-704C57BF0D6A}"), std::string("{00000000-1111-2222-3333-444444444444}")}) {
         std::string slow, fast_name;
-        int slow_result = sdk_scan(clsids, clsid, slow);
+        int slow_result = sdk_scan(clsid, slow);
         char name[512] = {};
         std::string probe = clsid;
         CharLowerBuffA(probe.data(), DWORD(probe.size()));
