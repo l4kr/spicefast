@@ -292,7 +292,9 @@ int main(int argc, char **argv) {
         std::printf("%-26s %-16s %llx\n", name.c_str(), mod.c_str(), (unsigned long long)r);
     }
 
-    const std::map<std::string, std::set<uintptr_t>> want = {
+    const std::map<std::string, std::set<uintptr_t>> older = {
+        {"shared server data", {0x235460}},
+        {"score download", {0x235490}},
         {"camera", {0x656F70}},
         {"akaname font preload", {0x30ACD9}},
         {"appeal card font preload", {0x1C8DBB, 0x5CE1E8}},
@@ -326,6 +328,47 @@ int main(int argc, char **argv) {
         {"sdvx boot frame cap", {0x5B5000}},
         {"internet clock wait", {0x33D30}},
     };
+    const std::map<std::string, std::set<uintptr_t>> current = {
+        {"akaname font preload", {0x333769}},
+        {"appeal card font preload", {0x1E931B, 0x5F8E88}},
+        {"camera", {0x6823A0}},
+        {"card reader", {0x9010}},
+        {"card reader sync", {0x93F0, 0x133D0}},
+        {"backup prompt", {0x62D4FD}},
+        {"wave sv7 update", {0x5701A0}},
+        {"wave clear skip", {0x5701D9}},
+        {"wave read timing", {0x69EFE0}},
+        {"wave table timing", {0x5689B0}},
+        {"online update", {0x5438E0}},
+        {"warning screen", {0x5CD284}},
+        {"boot end", {0x5CE190}},
+        {"loader idle wait", {0x6863D0}},
+        {"load poll wait", {0x68B635}},
+        {"display settle", {0x423111}},
+        {"sound decode", {0x6D5F10}},
+        {"sound bank", {0x676380}},
+        {"sound file", {0x6754F0}},
+        {"lz create", {0x31200}},
+        {"lz operate", {0x313A0}},
+        {"lz finish", {0x31450}},
+        {"lz destroy", {0x31500}},
+        {"avs memcpy", {0x25960}},
+        {"wave atexit", {0x7F0220}},
+        {"background wave data", {0x56D3E0}},
+        {"outline glyphs", {0x63A900}},
+        {"boot error screen", {0x507640}},
+        {"boot scene frame waits", {0x507493, 0x5075FB}},
+        {"watchdog start sleep", {0x420FCB}},
+        {"ifs load order", {0x687420}},
+        {"sdvx boot frame cap", {0x5DFBE0}},
+        {"internet clock wait", {0x33D30}},
+        {"shared server data", {0x25C260}},
+        {"score download", {0x25C290}},
+    };
+    auto image = reinterpret_cast<const uint8_t *>(load_module(L"soundvoltex.dll").base);
+    auto header = reinterpret_cast<const IMAGE_NT_HEADERS *>(image + reinterpret_cast<const IMAGE_DOS_HEADER *>(image)->e_lfanew);
+    bool is_current = header->FileHeader.TimeDateStamp == 0x6B2265BA;
+    const auto &want = is_current ? current : older;
     for (auto &w : want) {
         char msg[128];
         std::snprintf(msg, sizeof(msg), "%s lands on the expected instruction(s)", w.first.c_str());
@@ -333,7 +376,7 @@ int main(int argc, char **argv) {
     }
     check(got["iat libaio.dll"] == std::set<uintptr_t>({0x14190, 0x14198}), "libaio import slots found");
     check(got["iat avs2-core.dll"] == std::set<uintptr_t>({0xaf2b0, 0xaf2c0, 0xaf2e8}), "avs2-core import slots found");
-    check(got["iat soundvoltex.dll"] == std::set<uintptr_t>({0x89d008, 0x89d010, 0x89d030, 0x89d038, 0x89d058, 0x89d0a0, 0x89d120, 0x89d3d0, 0x89d5e0, 0x89d5e8, 0x89d5f8, 0x89d728, 0x89d738, 0x89d740, 0x89d748, 0x89d750, 0x89d758, 0x89d760, 0x89d768, 0x89d878, 0x89e188}), "all soundvoltex import slots found");
+    check(got["iat soundvoltex.dll"] == (is_current ? std::set<uintptr_t>({0x8CB000, 0x8CB010, 0x8CB018, 0x8CB038, 0x8CB048, 0x8CB100, 0x8CB118, 0x8CB388, 0x8CB5D0, 0x8CB5D8, 0x8CB5E8, 0x8CB720, 0x8CB738, 0x8CB740, 0x8CB748, 0x8CB750, 0x8CB758, 0x8CB760, 0x8CB768, 0x8CB868, 0x8CC0C8}) : std::set<uintptr_t>({0x89d008, 0x89d010, 0x89d030, 0x89d038, 0x89d058, 0x89d0a0, 0x89d120, 0x89d3d0, 0x89d5e0, 0x89d5e8, 0x89d5f8, 0x89d728, 0x89d738, 0x89d740, 0x89d748, 0x89d750, 0x89d758, 0x89d760, 0x89d768, 0x89d878, 0x89e188})), "all soundvoltex import slots found");
     {
         Module avs = load_module(L"avs2-core.dll");
         void **slot = nullptr;

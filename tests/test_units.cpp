@@ -43,6 +43,7 @@
 #include "../src/rect_copy.h"
 #include "../src/refresh_judge.h"
 #include "../src/s3p.h"
+#include "../src/score_wait.h"
 #include "../src/std_relay.h"
 #include "../src/splash_layout.h"
 #include "../src/splash_paint.h"
@@ -3958,6 +3959,96 @@ static void test_once_pick() {
     VirtualFree(mem, 0, MEM_RELEASE);
 }
 
+struct ServerJobs {
+    uint8_t bytes[0xA0] = {};
+    int32_t &scores() { return *reinterpret_cast<int32_t *>(bytes + 0x18); }
+    int32_t &frames() { return *reinterpret_cast<int32_t *>(bytes + 0x80); }
+    int32_t &moved_on() { return *reinterpret_cast<int32_t *>(bytes + 0x90); }
+};
+
+static void test_score_wait() {
+    const uint8_t original[score_wait_size] = {0x83, 0xB9, 0x80, 0, 0, 0, 0, 0x75, 0x0D, 0x83, 0x79, 0x18, 0, 0x75, 0x11, 0xC7, 0x41,
+                                              0x18, 1, 0, 0, 0, 0x83, 0x79, 0x18, 0, 0x0F, 0x84, 0x1A, 0, 0, 0, 0xC3};
+    const uint8_t next_job[] = {0xFF, 0x81, 0x90, 0, 0, 0, 0xC3};
+    auto mem = static_cast<uint8_t *>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    std::memcpy(mem, original, sizeof(original));
+    std::memcpy(mem + 58, next_job, sizeof(next_job));
+    auto job = reinterpret_cast<void (*)(ServerJobs *)>(mem);
+    {
+        ServerJobs s;
+        job(&s);
+        s.frames() = 1;
+        s.scores() = 2;
+        job(&s);
+        check(s.moved_on() == 0, "the stock game holds the loading screen until every score is in");
+    }
+    uint8_t code[score_wait_size] = {};
+    check(unblock_score_wait(original, code), "the score wait is recognised");
+    if (code[0]) std::memcpy(mem, code, sizeof(code));
+    FlushInstructionCache(GetCurrentProcess(), mem, 4096);
+    {
+        ServerJobs s;
+        job(&s);
+        check(s.scores() == 1, "the score download still starts");
+        check(s.moved_on() == 1, "the title screen opens without waiting for the scores");
+    }
+    {
+        ServerJobs s;
+        s.scores() = 2;
+        job(&s);
+        check(s.scores() == 2, "a score download that is already running is left alone");
+        check(s.moved_on() == 1, "a card can be used while scores are still downloading");
+    }
+    uint8_t other[score_wait_size];
+    std::memcpy(other, original, sizeof(other));
+    other[13] = 0x74;
+    check(!unblock_score_wait(other, code), "different game code is left untouched");
+    VirtualFree(mem, 0, MEM_RELEASE);
+}
+
+static void test_shared_data_age() {
+    constexpr int64_t second = 1'000'000'000, boot = 9'000 * second;
+    auto refetched = [](int64_t at, int64_t now) { return now - at > shared_data_stale_after; };
+    auto fetch = [](SharedDataAge &age, int64_t before, int64_t now) {
+        age.on_start(before, now, false);
+        age.on_done(now);
+    };
+    auto card = [](int64_t now) { return now - shared_data_stale_after - 1; };
+    {
+        SharedDataAge age;
+        fetch(age, card(boot), boot);
+        int64_t now = boot + 5 * second;
+        check(refetched(age.on_start(card(now), now, false), now), "with scores in, every card still gets fresh server data as in the stock game");
+    }
+    {
+        SharedDataAge age;
+        fetch(age, card(boot), boot);
+        for (int64_t after : {5, 100, 299}) {
+            int64_t now = boot + after * second, given = age.on_start(card(now), now, true);
+            check(!refetched(given, now), "a card used during the score download does not wait behind it");
+            age.on_done(given);
+        }
+        int64_t now = boot + 301 * second;
+        check(refetched(age.on_start(card(now), now, true), now), "server data older than 5 minutes is fetched again even during a score download");
+        age.on_done(now + second);
+        now += 100 * second;
+        check(!refetched(age.on_start(card(now), now, true), now), "freshly fetched server data counts as new again");
+    }
+    {
+        SharedDataAge age;
+        fetch(age, card(boot), boot);
+        int64_t now = boot + 90 * second;
+        check(!refetched(age.on_start(boot, now, true), now), "the attract loop does not queue a refetch behind the score download");
+    }
+    {
+        SharedDataAge age;
+        int64_t start = boot - shared_data_stale_after, now = boot + 15 * second;
+        age.on_start(start, boot + second, false);
+        age.on_done(start);
+        check(refetched(age.on_start(card(now), now, true), now), "server data that never arrived is always fetched");
+    }
+}
+
 static std::vector<uint8_t> clock_wait_code() {
     return {0x55, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x6C, 0x24, 0x20, 0x48, 0xC7, 0x45, 0x00, 0xFE, 0xFF,
             0xFF, 0xFF, 0x0F, 0xB6, 0x05, 0x67, 0x00, 0x00, 0x00, 0x85, 0xC0, 0x74, 0x06, 0x48, 0x8D, 0x65,
@@ -4111,6 +4202,8 @@ int main() {
     test_std_relay();
     test_clock_wait();
     test_memory_room();
+    test_score_wait();
+    test_shared_data_age();
     if (failures == 0) std::printf("units: all tests passed\n");
     return failures == 0 ? 0 : 1;
 }

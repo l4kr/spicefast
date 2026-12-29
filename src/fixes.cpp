@@ -51,6 +51,7 @@ Fix fix_readahead();
 Fix fix_iidxpace();
 Fix fix_sdvxpace();
 Fix fix_clockwait();
+Fix fix_scores();
 
 static Fix as(const char *key, Fix fix) {
     fix.key = key;
@@ -61,7 +62,7 @@ std::vector<Fix> fixes_for(GameKind kind) {
     switch (kind) {
     case GameKind::Vortex:
         return {fix_camera(), fix_serial(), fix_backup(), fix_wave(), fix_online(), fix_warning(),
-                fix_eventlog(), fix_loader(), fix_settle(), fix_sound(), fix_propcache(), fix_cstream(), fix_mfcache(), fix_fontprep(), fix_glyph(), fix_avsmem(), fix_waveasync(), fix_outline(), fix_bootscene(), fix_sleeps(), fix_lzprefetch(), fix_fontasync(), fix_adpcm(), fix_bootfiles(), fix_readahead(), fix_asio(), fix_sdvxpace(), fix_clockwait()};
+                fix_eventlog(), fix_loader(), fix_settle(), fix_sound(), fix_propcache(), fix_cstream(), fix_mfcache(), fix_fontprep(), fix_glyph(), fix_avsmem(), fix_waveasync(), fix_outline(), fix_bootscene(), fix_sleeps(), fix_lzprefetch(), fix_fontasync(), fix_adpcm(), fix_bootfiles(), fix_readahead(), fix_asio(), fix_sdvxpace(), fix_clockwait(), fix_scores()};
     case GameKind::Iidx:
         return {fix_iidxscene(), as("files", fix_bootfiles()), as("files", fix_readahead()), as("monitor", fix_monitorcheck()), as("monitor", fix_monitorrate()),
                 as("logo", fix_iidxlogo()), as("waits", fix_iidxwaits()), as("waits", fix_iidxbackup()), as("charts", fix_iidxcharts()), as("fonts", fix_iidxfonts()),
